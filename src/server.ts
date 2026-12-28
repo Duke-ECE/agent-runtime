@@ -508,7 +508,7 @@ export function createRuntime(
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const executor = config.sandboxManagerAddr ? new CubeToolExecutor(config.sandboxManagerAddr) : new NullExecutor();
+  const executor = config.sandboxManagerAddr ? new CubeToolExecutor(config.sandboxManagerAddr, config.sandboxServiceToken) : new NullExecutor();
   const { server, sessions } = createRuntime(config, executor);
   sessions.start();
 

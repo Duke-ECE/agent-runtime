@@ -5,7 +5,7 @@ import * as protoLoader from "@grpc/proto-loader";
 import type { ToolExecutionResult, ToolExecutor } from "./tools.js";
 
 type UnaryCallback = (error: grpc.ServiceError | null, response: Record<string, unknown>) => void;
-type UnaryMethod = (request: Record<string, unknown>, callback: UnaryCallback) => grpc.ClientUnaryCall;
+type UnaryMethod = (request: Record<string, unknown>, metadata: grpc.Metadata, callback: UnaryCallback) => grpc.ClientUnaryCall;
 type CubeClient = grpc.Client & Record<string, UnaryMethod>;
 
 function protoPath(): string {
@@ -26,12 +26,14 @@ function positiveInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-function unary(client: CubeClient, method: string, request: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+function unary(client: CubeClient, method: string, request: Record<string, unknown>, signal?: AbortSignal, token?: string): Promise<Record<string, unknown>> {
   if (signal?.aborted) return Promise.reject(new Error("tool canceled"));
   return new Promise((resolve, reject) => {
     let call: grpc.ClientUnaryCall;
     const onAbort = () => call.cancel();
-    call = client[method](request, (error, response) => {
+    const metadata = new grpc.Metadata();
+    if (token) metadata.set("authorization", `Bearer ${token}`);
+    call = client[method](request, metadata, (error, response) => {
       signal?.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve(response);
@@ -77,7 +79,7 @@ function toolPayload(tool: string, args: Record<string, unknown>): Record<string
 export class CubeToolExecutor implements ToolExecutor {
   private readonly client: CubeClient;
 
-  constructor(address: string) {
+  constructor(address: string, private readonly serviceToken?: string) {
     const definition = protoLoader.loadSync(protoPath(), { keepCase: true, longs: String, defaults: true, oneofs: true });
     const packageObject = grpc.loadPackageDefinition(definition) as unknown as {
       sandbox: { v3: { SessionSandboxService: grpc.ServiceClientConstructor } };
@@ -89,15 +91,15 @@ export class CubeToolExecutor implements ToolExecutor {
 
   async closeSession(sessionId: string): Promise<void> {
     if (!sessionId) return;
-    await unary(this.client, "closeSessionSandbox", { session_id: sessionId });
+    await unary(this.client, "closeSessionSandbox", { session_id: sessionId }, undefined, this.serviceToken);
   }
 
   async execute(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string): Promise<ToolExecutionResult> {
     if (!sessionId) return { ok: false, error: "session id is required for sandbox tools" };
     try {
       const payload = toolPayload(tool, args);
-      await unary(this.client, "ensureSessionSandbox", { session_id: sessionId }, signal);
-      const response = await unary(this.client, "executeTool", { session_id: sessionId, ...payload }, signal);
+      await unary(this.client, "ensureSessionSandbox", { session_id: sessionId }, signal, this.serviceToken);
+      const response = await unary(this.client, "executeTool", { session_id: sessionId, ...payload }, signal, this.serviceToken);
       const exitCode = Number(response.exit_code ?? 0);
       const stdout = String(response.stdout ?? "");
       const stderr = String(response.stderr ?? "");

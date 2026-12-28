@@ -135,6 +135,13 @@ Cube sandbox IDs. The deployment manifest leaves this feature off by default.
 | `LLM_BASE_URL`        | `https://api.openai.com/v1`   | Fallback OpenAI-compatible base URL           |
 | `LLM_MODEL`           | `gpt-4o-mini`                 | Fallback model id                             |
 | `SANDBOX_MANAGER_ADDR` | _(none)_ | Internal gRPC address of sandbox-manager; unset keeps tools disabled |
+| `SANDBOX_SERVICE_TOKEN` | _(none)_ | Sandbox-only bearer token sent on ensure, execute and close RPCs; required by the Alibaba manager, optional for the legacy Cube pilot |
+
+The sandbox token is independent of `SERVICE_TOKEN` used by session-manager.
+Neither the Alibaba API key nor Supabase credentials belong in the runtime's
+sandbox configuration. Unset tokens preserve legacy Cube compatibility; an
+authenticated manager rejects missing or incorrect tokens without an unauthenticated
+retry. Plaintext gRPC must remain on a trusted private container network.
 
 The server boots fine with no `LLM_*` env set; `Chat` then returns an `error`
 event explaining the LLM is not configured.

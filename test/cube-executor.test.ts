@@ -5,6 +5,42 @@ import { fileURLToPath } from "node:url";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { CubeToolExecutor } from "../src/cube-executor.js";
+import { loadConfig } from "../src/config.js";
+
+test("sandbox token configuration is separate from session-manager credentials", () => {
+  assert.equal(loadConfig({ SANDBOX_SERVICE_TOKEN: "sandbox-only", SERVICE_TOKEN: "session-only" }).sandboxServiceToken, "sandbox-only");
+  assert.equal(loadConfig({ SERVICE_TOKEN: "session-only" }).sandboxServiceToken, undefined);
+});
+
+test("sandbox executor authenticates ensure, execute and close without retrying denied calls", async () => {
+  const definition = protoLoader.loadSync(protoPath(), { keepCase: true, longs: String, defaults: true, oneofs: true });
+  const proto = grpc.loadPackageDefinition(definition) as any;
+  const server = new grpc.Server();
+  const seen: string[] = [];
+  const handler = (method: string) => (call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) => {
+    seen.push(method);
+    if (call.metadata.get("authorization").join() !== "Bearer sandbox-only") {
+      callback({ code: grpc.status.UNAUTHENTICATED, message: "denied" });
+      return;
+    }
+    assert.deepEqual(call.metadata.get("x-service-token"), []);
+    callback(null, { state: "SESSION_SANDBOX_STATE_READY", exit_code: 0, stdout: "authorized" });
+  };
+  server.addService(proto.sandbox.v3.SessionSandboxService.service, {
+    ensureSessionSandbox: handler("ensure"), executeTool: handler("execute"), closeSessionSandbox: handler("close"),
+  });
+  const port = await new Promise<number>((resolve, reject) => server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (e, p) => e ? reject(e) : resolve(p)));
+  const good = new CubeToolExecutor(`127.0.0.1:${port}`, "sandbox-only");
+  const bad = new CubeToolExecutor(`127.0.0.1:${port}`, "wrong");
+  try {
+    assert.deepEqual(await good.execute("bash", { command: "true" }, undefined, "s"), { ok: true, output: "authorized" });
+    await good.closeSession("s");
+    assert.deepEqual(seen, ["ensure", "execute", "close"]);
+    assert.equal((await bad.execute("bash", { command: "true" }, undefined, "s")).ok, false);
+    assert.deepEqual(seen, ["ensure", "execute", "close", "ensure"]);
+    await assert.rejects(bad.closeSession("s"), /denied/);
+  } finally { good.close(); bad.close(); server.forceShutdown(); }
+});
 
 function protoPath(): string {
   for (const rel of ["../../proto/sandbox/v3/session_sandbox.proto", "../proto/sandbox/v3/session_sandbox.proto"]) {

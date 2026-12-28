@@ -17,6 +17,8 @@ export interface ServiceConfig {
   hydrationMaxTurns: number;
   /** Internal sandbox-manager gRPC address; unset keeps tools disabled. */
   sandboxManagerAddr?: string;
+  /** Optional sandbox-only bearer token; never falls back to SERVICE_TOKEN. */
+  sandboxServiceToken?: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfig {
@@ -33,5 +35,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfig 
     serviceToken: env.SERVICE_TOKEN || undefined,
     hydrationMaxTurns: Number(env.HYDRATION_MAX_TURNS ?? 50),
     sandboxManagerAddr: env.SANDBOX_MANAGER_ADDR || undefined,
+    sandboxServiceToken: env.SANDBOX_SERVICE_TOKEN || undefined,
   };
 }
