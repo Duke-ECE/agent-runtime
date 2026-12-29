@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonObject, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { TranscriptTurn } from "./session-client.js";
 
 /**
@@ -134,12 +134,12 @@ export function extractTranscriptSystemPrompt(turns: TranscriptTurn[]): string {
   return prompt;
 }
 
-function parseArguments(raw: unknown, seq: number, name: string): Record<string, unknown> {
+function parseArguments(raw: unknown, seq: number, name: string): JsonObject {
   if (typeof raw === "string" && raw.length > 0) {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+        return parsed as JsonObject;
       }
     } catch {
       // fall through to the warning

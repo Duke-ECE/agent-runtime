@@ -338,7 +338,9 @@ test("template LLM changed after the session started: resume keeps the ORIGINAL 
   const state = runtime.sessions.get(session_id).agent.agent.state;
   assert.equal(state.model.id, "original-model");
   assert.deepEqual(
-    (state.messages as Array<{ role: string; model?: string }>).map((m) => [m.role, m.model]),
+    (state.messages as Array<{ role: string; model?: string }>)
+      .filter((m) => m.role !== "system")
+      .map((m) => [m.role, m.model]),
     [
       ["user", undefined],
       ["assistant", "original-model"],

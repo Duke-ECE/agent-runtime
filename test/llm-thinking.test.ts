@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import { createModel, createStreamFn, type SessionLlmConfig } from "../src/llm.js";
 
 test("DeepSeek Flash disables default thinking without changing other endpoints", async () => {
@@ -31,7 +32,7 @@ test("DeepSeek Flash disables default thinking without changing other endpoints"
       const endpoint = host === "api.deepseek.com" ? "https://api.deepseek.com" : "https://other.example.com";
       const stream = await createStreamFn({ ...config, baseUrl: endpoint })(
         { ...model, baseUrl: config.baseUrl },
-        { messages: [{ role: "user", content: "Say OK", timestamp: Date.now() }] },
+        normalizeContext({ messages: [{ role: "user", content: "Say OK", timestamp: Date.now() }] }),
       );
       const reply = await stream.result();
       assert.equal(reply.stopReason, "stop");

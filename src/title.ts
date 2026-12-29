@@ -1,3 +1,4 @@
+import { normalizeContext } from "@earendil-works/pi-ai";
 import { createModel, createStreamFn, type SessionLlmConfig } from "./llm.js";
 
 /**
@@ -35,10 +36,10 @@ export function sanitizeTitle(raw: string): string {
 export const generateTitle: TitleGenerator = async (llm, firstUserMessage) => {
   const stream = await createStreamFn(llm)(
     createModel(llm),
-    {
+    normalizeContext({
       systemPrompt: TITLE_SYSTEM_PROMPT,
       messages: [{ role: "user", content: firstUserMessage, timestamp: Date.now() }],
-    },
+    }),
     { maxTokens: TITLE_MAX_TOKENS },
   );
   const message = await stream.result();

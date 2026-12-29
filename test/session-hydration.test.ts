@@ -7,6 +7,11 @@ import * as protoLoader from "@grpc/proto-loader";
 import { createRuntime, type Runtime } from "../src/server.js";
 import type { ServiceConfig } from "../src/config.js";
 
+/** pi 1.x keeps the current prompt and tools in a leading system message. */
+function conversation<T extends { role: string }>(messages: T[]): T[] {
+  return messages.filter((message) => message.role !== "system");
+}
+
 function loadProto(rel: string): any {
   for (const base of ["../../", "../"]) {
     const candidate = fileURLToPath(new URL(base + rel, import.meta.url));
@@ -162,7 +167,7 @@ test("CreateSession hydrates the agent from a durable transcript", async (t) => 
     { session_id: "sess-hydrated", limit: 50, before_seq: 0, token: "test-token" },
   ]);
 
-  const messages = runtime.sessions.get("sess-hydrated").agent.agent.state.messages as any[];
+  const messages = conversation(runtime.sessions.get("sess-hydrated").agent.agent.state.messages as any[]);
   assert.deepEqual(
     messages.map((m) => m.role),
     ["user", "assistant", "assistant", "toolResult"],
@@ -192,7 +197,7 @@ test("CreateSession starts empty when the transcript fetch fails (fail-open)", a
   const created = await createSession({ user_id: "alice", session_id: "sess-gone" });
   assert.equal(created.session_id, "sess-gone");
   assert.equal(sessionManager.transcriptRequests.length, 1);
-  assert.deepEqual(runtime.sessions.get("sess-gone").agent.agent.state.messages, []);
+  assert.deepEqual(conversation(runtime.sessions.get("sess-gone").agent.agent.state.messages), []);
 });
 
 test("CreateSession starts empty when the transcript is empty", async (t) => {
@@ -203,7 +208,7 @@ test("CreateSession starts empty when the transcript is empty", async (t) => {
   const created = await createSession({ user_id: "alice", session_id: "sess-fresh" });
   assert.equal(created.session_id, "sess-fresh");
   assert.equal(sessionManager.transcriptRequests.length, 1);
-  assert.deepEqual(runtime.sessions.get("sess-fresh").agent.agent.state.messages, []);
+  assert.deepEqual(conversation(runtime.sessions.get("sess-fresh").agent.agent.state.messages), []);
 });
 
 test("CreateSession without a caller session_id does not fetch a transcript", async (t) => {
@@ -216,7 +221,7 @@ test("CreateSession without a caller session_id does not fetch a transcript", as
   const created = await createSession({ user_id: "alice" });
   assert.ok(created.session_id);
   assert.equal(sessionManager.transcriptRequests.length, 0);
-  assert.deepEqual(runtime.sessions.get(created.session_id).agent.agent.state.messages, []);
+  assert.deepEqual(conversation(runtime.sessions.get(created.session_id).agent.agent.state.messages), []);
 });
 
 test("CreateSession on resume applies the passed system_prompt and tools to the hydrated agent", async (t) => {
@@ -246,7 +251,7 @@ test("CreateSession on resume applies the passed system_prompt and tools to the 
   );
   // History still hydrated alongside the new prompt/tools.
   assert.deepEqual(
-    state.messages.map((m: { role: string }) => m.role),
+    conversation(state.messages).map((m) => m.role),
     ["user", "assistant"],
   );
 });
@@ -287,7 +292,7 @@ test("CreateSession on resume: transcript's last system message is the fallback 
   // Last system message wins; system turns never enter the pi history.
   assert.equal(state.systemPrompt, "newest persona");
   assert.deepEqual(
-    state.messages.map((m: { role: string }) => m.role),
+    conversation(state.messages).map((m) => m.role),
     ["user", "assistant"],
   );
 });
@@ -336,7 +341,7 @@ test("hydration with has_more hydrates the window and logs the skipped earlier h
   const { runtime, createSession } = await setup(t, sessionManager.addr);
 
   const created = await createSession({ user_id: "alice", session_id: "sess-has-more" });
-  const messages = runtime.sessions.get(created.session_id).agent.agent.state.messages as any[];
+  const messages = conversation(runtime.sessions.get(created.session_id).agent.agent.state.messages as any[]);
   assert.deepEqual(
     messages.map((m) => m.role),
     ["user", "assistant"],
@@ -364,7 +369,7 @@ test("a window boundary mid-tool-pair hydrates cleanly", async (t) => {
   const { runtime, createSession } = await setup(t, sessionManager.addr);
 
   const created = await createSession({ user_id: "alice", session_id: "sess-mid-pair" });
-  const messages = runtime.sessions.get(created.session_id).agent.agent.state.messages as any[];
+  const messages = conversation(runtime.sessions.get(created.session_id).agent.agent.state.messages as any[]);
   assert.deepEqual(
     messages.map((m) => m.role),
     ["user", "assistant"],
@@ -387,7 +392,7 @@ test("system fallback works when a system turn is inside the window", async (t) 
   const state = runtime.sessions.get(created.session_id).agent.agent.state;
   assert.equal(state.systemPrompt, "windowed persona");
   assert.deepEqual(
-    state.messages.map((m: { role: string }) => m.role),
+    conversation(state.messages).map((m) => m.role),
     ["user", "assistant"],
   );
 });
@@ -431,7 +436,7 @@ test("markers beyond the window are recovered via a full-transcript fetch", asyn
   assert.equal(state.systemPrompt, "head persona");
   // The conversation context still comes from the window only.
   assert.deepEqual(
-    state.messages.map((m: { role: string }) => m.role),
+    conversation(state.messages).map((m) => m.role),
     ["user", "assistant"],
   );
   // Two fetches: the window, then the full recovery fetch (limit unset).
