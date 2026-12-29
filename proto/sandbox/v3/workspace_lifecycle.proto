@@ -1,0 +1,271 @@
+syntax = "proto3";
+
+package sandbox.v3;
+
+import "google/protobuf/timestamp.proto";
+import "sandbox/v3/session_sandbox.proto";
+
+option go_package = "github.com/Duke-ECE/protos/gen/go/sandbox/v3;v3";
+
+// Opt-in durable lifecycle. The legacy SessionSandboxService is unchanged.
+// Only authenticated internal callers may use this service. The gateway derives
+// owner/actor identity from authentication and checks session ownership, ended
+// status and administrator privileges; IDs below are NOT authorization tokens.
+// The manager also validates persisted ownership, closed admission, revisions,
+// leases, quotas and deployment safety caps. Deployment scope is server-owned.
+service WorkspaceLifecycleService {
+  rpc GetWorkspace(GetWorkspaceRequest) returns (GetWorkspaceResponse);
+  rpc RequestWorkspaceAction(RequestWorkspaceActionRequest) returns (RequestWorkspaceActionResponse);
+  rpc GetWorkspaceOperation(GetWorkspaceOperationRequest) returns (GetWorkspaceOperationResponse);
+  rpc BeginWorkspaceTask(BeginWorkspaceTaskRequest) returns (BeginWorkspaceTaskResponse);
+  rpc RenewWorkspaceTask(RenewWorkspaceTaskRequest) returns (RenewWorkspaceTaskResponse);
+  rpc EndWorkspaceTask(EndWorkspaceTaskRequest) returns (EndWorkspaceTaskResponse);
+  rpc ExecuteWorkspaceTool(ExecuteWorkspaceToolRequest) returns (ExecuteWorkspaceToolResponse);
+  // Administrator-only RPCs; gateway verifies admin, manager authenticates the
+  // privileged caller. Runtime service credentials must not grant admin access.
+  rpc GetWorkspacePolicy(GetWorkspacePolicyRequest) returns (GetWorkspacePolicyResponse);
+  rpc UpdateWorkspacePolicy(UpdateWorkspacePolicyRequest) returns (UpdateWorkspacePolicyResponse);
+  rpc ListWorkspacePolicyRevisions(ListWorkspacePolicyRevisionsRequest) returns (ListWorkspacePolicyRevisionsResponse);
+  rpc RollbackWorkspacePolicy(RollbackWorkspacePolicyRequest) returns (RollbackWorkspacePolicyResponse);
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
+}
+
+message WorkspaceScope {
+  string session_id = 1;
+  string owner_id = 2;
+}
+
+enum WorkspacePhase {
+  WORKSPACE_PHASE_UNSPECIFIED = 0;
+  WORKSPACE_PHASE_ABSENT = 1;
+  WORKSPACE_PHASE_PROVISIONING = 2;
+  WORKSPACE_PHASE_RESTORING = 3;
+  WORKSPACE_PHASE_READY = 4;
+  WORKSPACE_PHASE_BUSY = 5;
+  WORKSPACE_PHASE_PAUSING = 6;
+  WORKSPACE_PHASE_SLEEPING = 7;
+  WORKSPACE_PHASE_RESUMING = 8;
+  WORKSPACE_PHASE_ARCHIVING = 9;
+  WORKSPACE_PHASE_RELEASING = 10;
+  WORKSPACE_PHASE_RELEASED = 11;
+  WORKSPACE_PHASE_UNKNOWN = 12;
+  WORKSPACE_PHASE_ERROR = 13;
+}
+
+enum WorkspaceSaveState {
+  WORKSPACE_SAVE_STATE_UNSPECIFIED = 0;
+  WORKSPACE_SAVE_STATE_NEVER_SAVED = 1;
+  WORKSPACE_SAVE_STATE_DIRTY_OR_UNKNOWN = 2;
+  WORKSPACE_SAVE_STATE_SAVING = 3;
+  WORKSPACE_SAVE_STATE_SAVED = 4;
+  WORKSPACE_SAVE_STATE_FAILED = 5;
+}
+
+// Browser-safe projection: deliberately excludes provider ID, object keys,
+// cloud endpoints, service credentials and task lease tokens. Reads never wake
+// an instance or reset last_activity_at. Generation is a monotonic instance
+// incarnation fence (not a content digest), including across release/recreate.
+message WorkspaceView {
+  WorkspaceScope scope = 1;
+  uint64 generation = 2;
+  WorkspacePhase phase = 3;
+  WorkspaceSaveState save_state = 4;
+  int64 policy_revision = 5;
+  google.protobuf.Timestamp last_activity_at = 6;
+  google.protobuf.Timestamp idle_deadline = 7;
+  google.protobuf.Timestamp sleep_deadline = 8;
+  google.protobuf.Timestamp lease_deadline = 9;
+  google.protobuf.Timestamp last_saved_at = 10;
+  optional int64 workspace_bytes = 11; // absent means not measured
+  int64 active_tasks = 12;
+  string operation_id = 13;
+  string error_code = 14; // stable sanitized application code, no cloud body
+  bool admission_closed = 15; // terminal for ended sessions
+  WorkspacePolicy effective_policy = 16;
+}
+
+message GetWorkspaceRequest { WorkspaceScope scope = 1; }
+message GetWorkspaceResponse { WorkspaceView workspace = 1; }
+
+enum WorkspaceAction {
+  WORKSPACE_ACTION_UNSPECIFIED = 0;
+  WORKSPACE_ACTION_PAUSE = 1;
+  WORKSPACE_ACTION_RESUME = 2;
+  WORKSPACE_ACTION_SAVE = 3;
+  WORKSPACE_ACTION_RELEASE = 4;
+  // Close admission durably before scheduling save/release. Retry after durable
+  // session end is permitted; new task admission is not. No forced data loss.
+  WORKSPACE_ACTION_END_SESSION = 5;
+}
+
+// A request ID deduplicates scope/action/generation as one immutable payload.
+// Reuse with a different payload fails ALREADY_EXISTS. Check deduplication before
+// stale generation rejection so retries return the original operation. Mutation
+// admission and operation recording must be atomic before provider side effects.
+message RequestWorkspaceActionRequest {
+  WorkspaceScope scope = 1;
+  string request_id = 2;
+  uint64 expected_generation = 3;
+  WorkspaceAction action = 4;
+}
+message RequestWorkspaceActionResponse { WorkspaceOperation operation = 1; }
+message GetWorkspaceOperationRequest {
+  WorkspaceScope scope = 1;
+  string operation_id = 2;
+}
+message GetWorkspaceOperationResponse { WorkspaceOperation operation = 1; }
+
+enum WorkspaceOperationState {
+  WORKSPACE_OPERATION_STATE_UNSPECIFIED = 0;
+  WORKSPACE_OPERATION_STATE_PENDING = 1;
+  WORKSPACE_OPERATION_STATE_RUNNING = 2;
+  WORKSPACE_OPERATION_STATE_SUCCEEDED = 3;
+  WORKSPACE_OPERATION_STATE_FAILED = 4;
+}
+message WorkspaceOperation {
+  string operation_id = 1;
+  WorkspaceScope scope = 2;
+  uint64 generation = 3;
+  WorkspaceAction action = 4;
+  WorkspaceOperationState state = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp completed_at = 7;
+  string error_code = 8;
+}
+
+// One task spans the entire model turn, including model waits and all tools.
+// Beginning a task does NOT create/resume compute; first tool does so lazily.
+// task_id is unique per turn, retry-idempotent and never reused after completion.
+// Expiry means uncertain work requiring reconciliation, not permission to replay.
+message BeginWorkspaceTaskRequest {
+  WorkspaceScope scope = 1;
+  string task_id = 2;
+}
+message BeginWorkspaceTaskResponse {
+  string lease_token = 1; // opaque internal capability; never sent to browser/logs
+  google.protobuf.Timestamp expires_at = 2;
+  int64 heartbeat_seconds = 3;
+}
+message RenewWorkspaceTaskRequest {
+  WorkspaceScope scope = 1;
+  string task_id = 2;
+  string lease_token = 3;
+}
+message RenewWorkspaceTaskResponse { google.protobuf.Timestamp expires_at = 1; }
+message EndWorkspaceTaskRequest {
+  WorkspaceScope scope = 1;
+  string task_id = 2;
+  string lease_token = 3;
+}
+message EndWorkspaceTaskResponse {}
+
+// Reject expired/stale task capabilities and closed admission before execution.
+// No automatic retries: transport failure may mean command execution occurred.
+// Manager serializes commands with lifecycle actions and fences provider writes.
+// Legacy tool/resource RPCs must not bypass these checks for managed workspaces.
+message ExecuteWorkspaceToolRequest {
+  WorkspaceScope scope = 1;
+  string task_id = 2;
+  string lease_token = 3;
+  int64 timeout_seconds = 4;
+  oneof tool {
+    ReadTool read = 5;
+    WriteTool write = 6;
+    EditTool edit = 7;
+    BashTool bash = 8;
+  }
+}
+message ExecuteWorkspaceToolResponse {
+  int32 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+  bool truncated = 4;
+}
+
+// Full replacement, not a sparse patch. All numeric values require validation
+// against cross-field rules and deployment/provider caps before atomic save.
+// No credentials or arbitrary endpoints. New instances use the current revision;
+// existing instances/operations keep their pinned revision. Existing-instance
+// application and destructive retention changes require separate confirmation;
+// this API does not implicitly apply either by saving a policy.
+message WorkspacePolicy {
+  bool idle_pause_enabled = 1;
+  int64 idle_timeout_seconds = 2;
+  int64 sleep_retention_seconds = 3;
+  int64 provider_lease_seconds = 4;
+  int64 renew_before_expiry_seconds = 5;
+  int64 max_continuous_run_seconds = 6;
+  int64 command_timeout_seconds = 7;
+  int64 task_heartbeat_seconds = 8;
+  int64 task_lease_timeout_seconds = 9;
+  int64 archive_timeout_seconds = 10;
+  int64 archive_max_attempts = 11;
+  int64 archive_retry_backoff_seconds = 12;
+  int64 archive_recovery_window_seconds = 13;
+  int64 provider_expiry_margin_seconds = 14;
+  int64 max_active_instances = 15;
+  int64 max_sleeping_instances = 16;
+  int64 archive_reserved_active_slots = 17;
+  int64 max_workspace_bytes = 18;
+  int64 max_file_bytes = 19;
+  int64 max_workspace_files = 20;
+  repeated string archive_exclude_patterns = 21;
+  int64 archive_versions_to_keep = 22;
+  bool workspace_auto_delete_enabled = 23;
+  int64 workspace_retention_days = 24;
+  int64 incomplete_upload_retention_hours = 25;
+  int64 reconcile_interval_seconds = 26;
+  int64 ui_poll_interval_seconds = 27;
+}
+message WorkspacePolicyRevision {
+  int64 revision = 1;
+  WorkspacePolicy policy = 2;
+  string actor_id = 3;
+  google.protobuf.Timestamp created_at = 4;
+  int64 rolled_back_from_revision = 5; // zero for a normal update
+}
+message WorkspacePolicyBound {
+  string field = 1; // exact WorkspacePolicy field name
+  int64 minimum = 2;
+  int64 maximum = 3;
+  string constraint_code = 4; // additional cross-field validation identifier
+}
+message GetWorkspacePolicyRequest { string actor_id = 1; }
+message GetWorkspacePolicyResponse {
+  WorkspacePolicyRevision current = 1;
+  repeated WorkspacePolicyBound bounds = 2;
+}
+message UpdateWorkspacePolicyRequest {
+  string actor_id = 1;
+  string request_id = 2;
+  int64 expected_revision = 3;
+  WorkspacePolicy policy = 4;
+}
+message UpdateWorkspacePolicyResponse { WorkspacePolicyRevision revision = 1; }
+message ListWorkspacePolicyRevisionsRequest {
+  string actor_id = 1;
+  int32 page_size = 2; // capped by server
+  string page_token = 3;
+}
+message ListWorkspacePolicyRevisionsResponse {
+  repeated WorkspacePolicyRevision revisions = 1;
+  string next_page_token = 2;
+}
+// Creates a NEW audited revision after validating the historic policy against
+// today's caps. Never mutates history or rolls revision counters backwards.
+message RollbackWorkspacePolicyRequest {
+  string actor_id = 1;
+  string request_id = 2;
+  int64 expected_revision = 3;
+  int64 target_revision = 4;
+}
+message RollbackWorkspacePolicyResponse { WorkspacePolicyRevision revision = 1; }
+message ListWorkspacesRequest {
+  string actor_id = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+}
+message ListWorkspacesResponse {
+  repeated WorkspaceView workspaces = 1;
+  string next_page_token = 2;
+}

@@ -21,6 +21,12 @@ To refresh the pinned proto copy:
 npm run sync-proto
 ```
 
+The optional workspace lifecycle uses `sandbox.v3.WorkspaceLifecycleService`
+from `v0.10.0` (`npm run sync-workspace-proto`). Set
+`SANDBOX_WORKSPACE_LIFECYCLE=1` with the internal manager address and service
+token only when deploying matching lifecycle services. A task lease covers
+model waits and tool calls. Starting a turn alone does not allocate compute.
+
 ## Sessions
 
 In-memory session map. `CreateSession` issues `sess-<random>` ids and enforces

@@ -406,8 +406,11 @@ export function createRuntime(
         }
       });
 
-      agent
-        .prompt(content ?? "")
+      const runPrompt = () => agent.prompt(content ?? "");
+      const turn = executor instanceof CubeToolExecutor
+        ? executor.runTurn(session.id, session.userId, runPrompt, () => agent.abort())
+        : runPrompt();
+      turn
         .then(() => {
           // Skip the write-through on error/abort turns and on client disconnect.
           if (!turnFailed && !call.cancelled) {
@@ -508,7 +511,9 @@ export function createRuntime(
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const executor = config.sandboxManagerAddr ? new CubeToolExecutor(config.sandboxManagerAddr, config.sandboxServiceToken) : new NullExecutor();
+  const executor = config.sandboxManagerAddr
+    ? new CubeToolExecutor(config.sandboxManagerAddr, config.sandboxServiceToken, config.sandboxLifecycle)
+    : new NullExecutor();
   const { server, sessions } = createRuntime(config, executor);
   sessions.start();
 

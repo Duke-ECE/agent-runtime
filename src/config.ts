@@ -19,6 +19,7 @@ export interface ServiceConfig {
   sandboxManagerAddr?: string;
   /** Optional sandbox-only bearer token; never falls back to SERVICE_TOKEN. */
   sandboxServiceToken?: string;
+  sandboxLifecycle?: boolean;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfig {
@@ -36,5 +37,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfig 
     hydrationMaxTurns: Number(env.HYDRATION_MAX_TURNS ?? 50),
     sandboxManagerAddr: env.SANDBOX_MANAGER_ADDR || undefined,
     sandboxServiceToken: env.SANDBOX_SERVICE_TOKEN || undefined,
+    sandboxLifecycle: env.SANDBOX_WORKSPACE_LIFECYCLE === "1",
   };
 }

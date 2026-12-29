@@ -1,15 +1,17 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import type { ToolExecutionResult, ToolExecutor } from "./tools.js";
+import { withWorkspaceTurn } from "./workspace-turn.js";
 
 type UnaryCallback = (error: grpc.ServiceError | null, response: Record<string, unknown>) => void;
-type UnaryMethod = (request: Record<string, unknown>, metadata: grpc.Metadata, callback: UnaryCallback) => grpc.ClientUnaryCall;
+type UnaryMethod = (request: Record<string, unknown>, metadata: grpc.Metadata, options: grpc.CallOptions, callback: UnaryCallback) => grpc.ClientUnaryCall;
 type CubeClient = grpc.Client & Record<string, UnaryMethod>;
 
-function protoPath(): string {
-  for (const rel of ["../../proto/sandbox/v3/session_sandbox.proto", "../proto/sandbox/v3/session_sandbox.proto"]) {
+function protoPath(filename: string): string {
+  for (const rel of [`../../proto/sandbox/v3/${filename}`, `../proto/sandbox/v3/${filename}`]) {
     const candidate = fileURLToPath(new URL(rel, import.meta.url));
     if (existsSync(candidate)) return candidate;
   }
@@ -33,7 +35,7 @@ function unary(client: CubeClient, method: string, request: Record<string, unkno
     const onAbort = () => call.cancel();
     const metadata = new grpc.Metadata();
     if (token) metadata.set("authorization", `Bearer ${token}`);
-    call = client[method](request, metadata, (error, response) => {
+    call = client[method](request, metadata, { deadline: Date.now() + (method === "executeWorkspaceTool" ? 180_000 : 55_000) }, (error, response) => {
       signal?.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve(response);
@@ -78,28 +80,69 @@ function toolPayload(tool: string, args: Record<string, unknown>): Record<string
 
 export class CubeToolExecutor implements ToolExecutor {
   private readonly client: CubeClient;
+  private readonly turns = new Map<string, Record<string, unknown> | null>();
 
-  constructor(address: string, private readonly serviceToken?: string) {
-    const definition = protoLoader.loadSync(protoPath(), { keepCase: true, longs: String, defaults: true, oneofs: true });
+  constructor(address: string, private readonly serviceToken?: string, private readonly managed = false) {
+    if (managed && !serviceToken) throw new Error("sandbox service token is required");
+    const source = protoPath(managed ? "workspace_lifecycle.proto" : "session_sandbox.proto");
+    const includeDirs = [fileURLToPath(new URL("../../", `file://${source}`))];
+    const definition = protoLoader.loadSync(source, { keepCase: true, longs: String, defaults: true, oneofs: true, includeDirs });
     const packageObject = grpc.loadPackageDefinition(definition) as unknown as {
-      sandbox: { v3: { SessionSandboxService: grpc.ServiceClientConstructor } };
+      sandbox: { v3: { SessionSandboxService: grpc.ServiceClientConstructor; WorkspaceLifecycleService: grpc.ServiceClientConstructor } };
     };
-    this.client = new packageObject.sandbox.v3.SessionSandboxService(address, grpc.credentials.createInsecure()) as CubeClient;
+    const Service = managed ? packageObject.sandbox.v3.WorkspaceLifecycleService : packageObject.sandbox.v3.SessionSandboxService;
+    this.client = new Service(address, grpc.credentials.createInsecure()) as CubeClient;
   }
 
   close(): void { this.client.close(); }
 
   async closeSession(sessionId: string): Promise<void> {
-    if (!sessionId) return;
+    if (!sessionId || this.managed) return;
     await unary(this.client, "closeSessionSandbox", { session_id: sessionId }, undefined, this.serviceToken);
+  }
+
+  async runTurn<T>(sessionId: string, ownerId: string, run: () => Promise<T>, abort: () => void): Promise<T> {
+    if (!this.managed) return run();
+    if (!sessionId || !ownerId || this.turns.has(sessionId)) throw new Error("sandbox task unavailable");
+    this.turns.set(sessionId, null);
+    const request = { scope: { session_id: sessionId, owner_id: ownerId }, task_id: randomUUID(), lease_token: "" };
+    const call = (method: string) => unary(this.client, method, request, undefined, this.serviceToken);
+    try {
+      return await withWorkspaceTurn({
+        begin: async () => {
+          const response = await call("beginWorkspaceTask");
+          const heartbeat = Number(response.heartbeat_seconds);
+          if (typeof response.lease_token !== "string" || !response.lease_token || !Number.isSafeInteger(heartbeat) || heartbeat < 1 || heartbeat > 60) {
+            throw new Error("invalid sandbox lease");
+          }
+          request.lease_token = response.lease_token;
+          this.turns.set(sessionId, request);
+          return heartbeat;
+        },
+        renew: async () => { await call("renewWorkspaceTask"); },
+        end: async () => { await call("endWorkspaceTask"); },
+      }, run, () => {
+        this.turns.set(sessionId, null);
+        abort();
+      });
+    } finally {
+      this.turns.delete(sessionId);
+    }
   }
 
   async execute(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string): Promise<ToolExecutionResult> {
     if (!sessionId) return { ok: false, error: "session id is required for sandbox tools" };
     try {
       const payload = toolPayload(tool, args);
-      await unary(this.client, "ensureSessionSandbox", { session_id: sessionId }, signal, this.serviceToken);
-      const response = await unary(this.client, "executeTool", { session_id: sessionId, ...payload }, signal, this.serviceToken);
+      let response: Record<string, unknown>;
+      if (this.managed) {
+        const turn = this.turns.get(sessionId);
+        if (!turn) return { ok: false, error: "sandbox task lease is not active" };
+        response = await unary(this.client, "executeWorkspaceTool", { ...turn, ...payload }, signal, this.serviceToken);
+      } else {
+        await unary(this.client, "ensureSessionSandbox", { session_id: sessionId }, signal, this.serviceToken);
+        response = await unary(this.client, "executeTool", { session_id: sessionId, ...payload }, signal, this.serviceToken);
+      }
       const exitCode = Number(response.exit_code ?? 0);
       const stdout = String(response.stdout ?? "");
       const stderr = String(response.stderr ?? "");
