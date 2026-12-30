@@ -9,7 +9,7 @@ import { extractTranscriptLlm, extractTranscriptSystemPrompt, transcriptToMessag
 import { createModel, createStreamFn, type SessionLlmConfig } from "./llm.js";
 import { createSessionClient, type TranscriptTurn, type TurnMessageInput } from "./session-client.js";
 import { SessionManager, assertOwner, grpcError } from "./session-manager.js";
-import { generateTitle, sanitizeTitle, type TitleGenerator } from "./title.js";
+import { generateTitle, resolveTitleProvider, sanitizeTitle, type TitleGenerator } from "./title.js";
 import { buildTools, NullExecutor, type ToolExecutor } from "./tools.js";
 import {
   parsePermissionMode, permissionPolicyText, toolsForPermission, type PermissionMode,
@@ -24,8 +24,6 @@ interface RuntimeSession extends TurnMarkers {
   sessionId: string;
   agent: Agent;
   llm: SessionLlmConfig;
-  /** Optional platform title-generation model; absent = use the session llm. */
-  titleLlm?: SessionLlmConfig;
   /** True until the first completed Chat turn has been offered a generated title. */
   titlePending: boolean;
   turnInProgress?: boolean;
@@ -126,6 +124,7 @@ export interface RuntimeOptions {
    * tests; defaults to a direct model call seeded with the first user message.
    */
   titleGenerator?: TitleGenerator;
+  titleRetryDelayMs?: number;
 }
 
 export function createRuntime(
@@ -190,15 +189,6 @@ export function createRuntime(
     };
   }
 
-  // The platform title provider is a complete triple or absent. A partial
-  // value is rejected rather than merged with the chat model, so a bad
-  // provider configuration can never silently send title requests to the
-  // session's own endpoint.
-  function resolveTitleLlm(req: { api_key?: string; base_url?: string; model?: string } | undefined): SessionLlmConfig | undefined {
-    if (!req?.api_key || !req?.base_url || !req?.model) return undefined;
-    return { apiKey: req.api_key, baseUrl: req.base_url, model: req.model };
-  }
-
   const packageDefinition = protoLoader.loadSync(resolveProtoPath(), {
     keepCase: true,
     longs: String,
@@ -212,11 +202,10 @@ export function createRuntime(
 
   const service: grpc.UntypedServiceImplementation = {
     async createSession(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
-      const { user_id, session_id, llm, title_llm, system_prompt, tools: toolNames, permission_mode } = call.request as {
+      const { user_id, session_id, llm, system_prompt, tools: toolNames, permission_mode } = call.request as {
         user_id?: string;
         session_id?: string;
         llm?: { api_key?: string; base_url?: string; model?: string };
-        title_llm?: { api_key?: string; base_url?: string; model?: string };
         system_prompt?: string;
         tools?: string[];
         permission_mode?: string;
@@ -363,7 +352,6 @@ export function createRuntime(
             const state: RuntimeSession = {
               sessionId,
               llm: resolved,
-              titleLlm: resolveTitleLlm(title_llm),
               // Only a session that began empty gets an auto title after its
               // first completed turn; hydrated/history-seeded sessions don't.
               titlePending: !history,
@@ -611,15 +599,17 @@ export function createRuntime(
             if (sessionClient && session.agent.titlePending) {
               session.agent.titlePending = false;
               const llm = session.agent.llm;
-              const titleLlm = session.agent.titleLlm ?? llm;
-              const generate = () => titleGenerator(titleLlm, content ?? "");
+              const generate = async () => {
+                const provider = await resolveTitleProvider(config.titleProviderUrl, config.titleProviderServiceToken);
+                return titleGenerator(provider ?? llm, content ?? "");
+              };
               // One delayed retry: the free-tier default model 429s often
               // enough that a single attempt is noticeably lossy.
               const retryOnce = () =>
                 new Promise<string>((resolve, reject) => {
                   setTimeout(() => {
                     generate().then(resolve, reject);
-                  }, 30_000);
+                  }, options.titleRetryDelayMs ?? 30_000);
                 });
               void generate()
                 .catch(() => retryOnce())

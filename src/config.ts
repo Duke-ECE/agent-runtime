@@ -15,6 +15,10 @@ export interface ServiceConfig {
   serviceToken?: string;
   /** Max transcript messages fetched when hydrating a session on resume. */
   hydrationMaxTurns: number;
+  /** Private gateway URL of the uncached title-provider lookup. */
+  titleProviderUrl?: string;
+  /** Dedicated token for the title-provider lookup. */
+  titleProviderServiceToken?: string;
   /** Internal sandbox-manager gRPC address; unset keeps tools disabled. */
   sandboxManagerAddr?: string;
   /** Optional sandbox-only bearer token; never falls back to SERVICE_TOKEN. */
@@ -35,6 +39,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfig 
     sessionManagerAddr: env.SESSION_MANAGER_ADDR || undefined,
     serviceToken: env.SERVICE_TOKEN || undefined,
     hydrationMaxTurns: Number(env.HYDRATION_MAX_TURNS ?? 50),
+    titleProviderUrl: env.TITLE_PROVIDER_URL || undefined,
+    titleProviderServiceToken: env.TITLE_PROVIDER_SERVICE_TOKEN || undefined,
     sandboxManagerAddr: env.SANDBOX_MANAGER_ADDR || undefined,
     sandboxServiceToken: env.SANDBOX_SERVICE_TOKEN || undefined,
     sandboxLifecycle: env.SANDBOX_WORKSPACE_LIFECYCLE === "1",

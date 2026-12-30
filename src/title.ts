@@ -57,3 +57,32 @@ export const generateTitle: TitleGenerator = async (llm, firstUserMessage) => {
   }
   return text;
 };
+
+
+// Resolve on each attempt so a removed provider is not reused, including
+// after a delayed retry. Lookup failures fall back to the chat model.
+export async function resolveTitleProvider(url?: string, token?: string): Promise<SessionLlmConfig | undefined> {
+  if (!url || !token) return undefined;
+  try {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (response.status === 204) return undefined;
+    if (!response.ok) {
+      console.warn(`title provider lookup returned HTTP ${response.status}`);
+      return undefined;
+    }
+    const config = await response.json() as { api_key?: string; base_url?: string; model?: string } | null;
+    if (config && typeof config.api_key === "string" && config.api_key
+      && typeof config.base_url === "string" && config.base_url
+      && typeof config.model === "string" && config.model) {
+      return { apiKey: config.api_key, baseUrl: config.base_url, model: config.model };
+    }
+  } catch {
+    console.warn("title provider lookup failed");
+  }
+  return undefined;
+}

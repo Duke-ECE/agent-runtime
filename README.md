@@ -61,14 +61,19 @@ the session could switch models) and the deleted-template prompt fallback.
 Auto session titles: after the **first completed Chat turn** of a session that
 began empty (not hydrated, no seeded history), the runtime makes one detached
 one-shot call ("title this conversation", seeded with the first user message)
-to `CreateSession.title_llm` when the gateway supplies a complete platform
-title provider, or to the session's own model otherwise. It sanitizes the
-result (first line, trimmed, surrounding quotes stripped, capped at 80 chars)
-and reports it via `session.v1.SetTitle` (fire-and-log, `x-service-token`).
-Failures — LLM or session-manager — only warn and never affect the chat path.
-The title model never replaces the chat model, frozen session configuration,
-or transcript LLM record; a partial `title_llm` is ignored and falls back to
-the session model.
+to the current platform title provider, with the session's own model as
+fallback. A private gateway lookup runs before each attempt, including the
+single delayed retry. The runtime sanitizes the result (first line, trimmed,
+surrounding quotes stripped, capped at 80 chars) and reports it via
+`session.v1.SetTitle` with `x-service-token`. Title failures only warn and
+never affect chat or its frozen configuration. The legacy
+`CreateSession.title_llm` field is ignored.
+
+- `TITLE_PROVIDER_URL` — Full private gateway URL ending in
+  `/internal/llm-providers/title`. Use HTTPS outside the trusted local
+  Compose network. Unset uses the chat model for titles.
+- `TITLE_PROVIDER_SERVICE_TOKEN` — Dedicated bearer token shared with
+  the gateway. Unset disables lookup and uses the chat model for titles.
 
 LLM config resolution per session: `CreateSession.llm` (api_key / base_url /
 model) wins; anything absent falls back to `LLM_API_KEY` / `LLM_BASE_URL` /

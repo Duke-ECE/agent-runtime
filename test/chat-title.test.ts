@@ -144,6 +144,7 @@ async function setup(
   script: (requestIndex: number) => LlmReply,
   opts: {
     runtimeOptions?: RuntimeOptions;
+    titleProviderUrl?: string;
     transcript?: Array<{ seq: number; role: string; content_json: string; created_at: string }>;
     setTitleError?: grpc.status;
   } = {},
@@ -164,8 +165,10 @@ async function setup(
     sessionManagerAddr: sessionManager.addr,
     serviceToken: "test-token",
     hydrationMaxTurns: 50,
+    titleProviderUrl: opts.titleProviderUrl,
+    titleProviderServiceToken: "test-title-token",
   };
-  const { server } = createRuntime(config, undefined, opts.runtimeOptions);
+  const { server } = createRuntime(config, undefined, { titleRetryDelayMs: 5, ...opts.runtimeOptions });
   const port = await new Promise<number>((resolve, reject) => {
     server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, p) =>
       err ? reject(err) : resolve(p),
@@ -339,39 +342,81 @@ test("default title generator uses the session LLM and its output is sanitized",
   assert.equal(titles[0].title, "How to fix flaky tests");
 });
 
-test("title_llm powers titles only and never the chat model", async (t) => {
+async function startTitleLookup(t: import("node:test").TestContext, baseUrl: () => string | undefined) {
+  let requests = 0;
+  const server = createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer test-title-token");
+    requests++;
+    const url = baseUrl();
+    if (!url) {
+      res.writeHead(204, { "cache-control": "no-store" }).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ api_key: "title-key", base_url: url, model: "title-model" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}/internal/llm-providers/title`, requests: () => requests };
+}
+
+test("the current platform provider serves only the title", async (t) => {
   const titleLlm = await startFakeLlm(() => textReply('"Platform title"'));
   t.after(() => titleLlm.close());
-  const { createSession, chat, titles, llmRequests } = await setup(t, () => textReply("chat answer"));
-  const { session_id } = await createSession({
-    user_id: "alice",
-    title_llm: { api_key: "title-key", base_url: titleLlm.url, model: "title-model" },
+  const lookup = await startTitleLookup(t, () => titleLlm.url);
+  const { createSession, chat, titles, llmRequests } = await setup(t, () => textReply("chat answer"), {
+    titleProviderUrl: lookup.url,
   });
-
+  const { session_id } = await createSession({ user_id: "alice" });
+  assert.equal(lookup.requests(), 0, "creating a session does not fetch a title key");
   const events = await chat({ session_id, content: "how do I fix flaky tests?", user_id: "alice" });
   assert.ok(events.find((e) => e.done));
-
   await waitFor(() => titles.length === 1);
   assert.equal(titles[0].title, "Platform title");
-  assert.equal(llmRequests(), 1, "the chat model serves only the chat turn");
-  assert.equal(titleLlm.requests(), 1, "the title model serves only the title request");
+  assert.equal(llmRequests(), 1);
+  assert.equal(titleLlm.requests(), 1);
 });
 
-test("incomplete title_llm falls back to the session model", async (t) => {
+test("a provider removed after session creation is never called for the first title", async (t) => {
+  const removed = await startFakeLlm(() => textReply("Old title"));
+  t.after(() => removed.close());
+  let current: string | undefined = removed.url;
+  const lookup = await startTitleLookup(t, () => current);
   const { createSession, chat, titles, llmRequests } = await setup(t, (i) =>
-    i === 1 ? textReply("chat answer") : textReply("Session title"),
+    textReply(i === 1 ? "chat answer" : "Session title"), { titleProviderUrl: lookup.url },
   );
   const { session_id } = await createSession({
     user_id: "alice",
-    title_llm: { api_key: "title-key", base_url: "", model: "title-model" },
+    title_llm: { api_key: "old-key", base_url: removed.url, model: "old-model" },
   });
-
-  const events = await chat({ session_id, content: "a question", user_id: "alice" });
-  assert.ok(events.find((e) => e.done));
-
+  current = undefined;
+  await chat({ session_id, content: "a question", user_id: "alice" });
   await waitFor(() => titles.length === 1);
   assert.equal(titles[0].title, "Session title");
+  assert.equal(lookup.requests(), 1);
+  assert.equal(removed.requests(), 0);
   assert.equal(llmRequests(), 2);
+});
+
+test("a title retry resolves the provider again after removal", async (t) => {
+  let current: string | undefined;
+  const removed = await startFakeLlm(() => {
+    current = undefined;
+    return { status: 400 };
+  });
+  current = removed.url;
+  t.after(() => removed.close());
+  const lookup = await startTitleLookup(t, () => current);
+  const { createSession, chat, titles } = await setup(t, (i) =>
+    textReply(i === 1 ? "chat answer" : "Fallback title"), { titleProviderUrl: lookup.url },
+  );
+  const { session_id } = await createSession({ user_id: "alice" });
+  await chat({ session_id, content: "a question", user_id: "alice" });
+  await waitFor(() => titles.length === 1);
+  assert.equal(titles[0].title, "Fallback title");
+  assert.equal(lookup.requests(), 2);
+  assert.equal(removed.requests(), 1);
 });
 
 test("sanitizeTitle normalizes raw LLM output", () => {
