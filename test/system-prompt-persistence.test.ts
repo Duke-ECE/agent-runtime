@@ -202,9 +202,9 @@ test("fresh session with a system prompt records it once, before the first turn'
   await chat({ session_id, content: "hi", user_id: "alice" });
   await waitFor(() => appends.length === 1);
   // System turn first, then the frozen LLM config turn, then the conversation.
-  assert.deepEqual(roles(appends[0]), ["system", "config", "user", "assistant"]);
+  assert.deepEqual(roles(appends[0]), ["system", "tools", "config", "user", "assistant"]);
   assert.deepEqual(JSON.parse(appends[0].messages[0].content_json), { content: "You are a pirate tutor." });
-  const configTurn = JSON.parse(appends[0].messages[1].content_json);
+  const configTurn = JSON.parse(appends[0].messages[2].content_json);
   assert.equal(configTurn.llm.api_key, "test-key");
   assert.equal(configTurn.llm.model, "test-model");
 
@@ -222,7 +222,7 @@ test("session with an empty system prompt never records a system message", async
   await chat({ session_id, content: "again", user_id: "alice" });
   await waitFor(() => appends.length === 2);
   // First turn still records the frozen LLM triple; no system turn anywhere.
-  assert.deepEqual(roles(appends[0]), ["config", "user", "assistant"]);
+  assert.deepEqual(roles(appends[0]), ["tools", "config", "user", "assistant"]);
   assert.deepEqual(roles(appends[1]), ["user", "assistant"]);
 });
 
@@ -243,7 +243,7 @@ test("resumed session with an unchanged prompt does not re-record the transcript
   await waitFor(() => appends.length === 1);
   // Unchanged prompt is not re-recorded, but the pre-config-turn transcript
   // has no config marker yet, so the frozen triple is recorded once.
-  assert.deepEqual(roles(appends[0]), ["config", "user", "assistant"]);
+  assert.deepEqual(roles(appends[0]), ["tools", "config", "user", "assistant"]);
 });
 
 test("resumed session whose request prompt differs from the recorded one re-records it on the next turn", async (t) => {
@@ -266,7 +266,7 @@ test("resumed session whose request prompt differs from the recorded one re-reco
   await waitFor(() => appends.length === 1);
   // Changed prompt re-recorded; the pre-config-turn transcript also gets its
   // first config marker, placed between the system and user turns.
-  assert.deepEqual(roles(appends[0]), ["system", "config", "user", "assistant"]);
+  assert.deepEqual(roles(appends[0]), ["system", "tools", "config", "user", "assistant"]);
   assert.deepEqual(JSON.parse(appends[0].messages[0].content_json), { content: "new persona" });
 
   await chat({ session_id, content: "once more", user_id: "alice" });

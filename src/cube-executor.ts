@@ -130,6 +130,30 @@ export class CubeToolExecutor implements ToolExecutor {
     }
   }
 
+  async readWorkspaceFile(sessionId: string, path: string): Promise<{ content: string; truncated?: boolean }> {
+    if (!this.managed) return { content: await this.readLegacyWorkspaceFile(sessionId, path) };
+    const turn = this.turns.get(sessionId);
+    if (!turn) throw new Error("sandbox task lease is not active");
+    const response = await unary(this.client, "executeWorkspaceTool", { ...turn, read: { path, offset_lines: 0, limit_lines: 0 } }, undefined, this.serviceToken);
+    const exitCode = Number(response.exit_code ?? 0);
+    if (exitCode !== 0) {
+      const stderr = String(response.stderr ?? "");
+      throw new Error(`exit code ${exitCode}${stderr ? `\n${stderr}` : ""}`);
+    }
+    return { content: String(response.stdout ?? ""), ...(response.truncated ? { truncated: true } : {}) };
+  }
+
+  private async readLegacyWorkspaceFile(sessionId: string, path: string): Promise<string> {
+    await unary(this.client, "ensureSessionSandbox", { session_id: sessionId }, undefined, this.serviceToken);
+    const response = await unary(this.client, "executeTool", { session_id: sessionId, read: { path, offset_lines: 0, limit_lines: 0 } }, undefined, this.serviceToken);
+    const exitCode = Number(response.exit_code ?? 0);
+    if (exitCode !== 0) {
+      const stderr = String(response.stderr ?? "");
+      throw new Error(`exit code ${exitCode}${stderr ? `\n${stderr}` : ""}`);
+    }
+    return String(response.stdout ?? "");
+  }
+
   async execute(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string): Promise<ToolExecutionResult> {
     if (!sessionId) return { ok: false, error: "session id is required for sandbox tools" };
     try {

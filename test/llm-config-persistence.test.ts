@@ -216,8 +216,8 @@ test("fresh session records its frozen LLM triple on the first AppendTurn, then 
   await chat({ session_id, content: "hi", user_id: "alice" });
   await waitFor(() => appends.length === 1);
   // No system prompt: the config turn leads the turn's messages.
-  assert.deepEqual(roles(appends[0]), ["config", "user", "assistant"]);
-  assert.deepEqual(JSON.parse(appends[0].messages[0].content_json), {
+  assert.deepEqual(roles(appends[0]), ["tools", "config", "user", "assistant"]);
+  assert.deepEqual(JSON.parse(appends[0].messages[1].content_json), {
     llm: { api_key: "sk-custom", base_url: llmUrl, model: "custom-model" },
   });
 
@@ -253,7 +253,7 @@ test("resume: transcript config beats the request llm (frozen triple wins)", asy
   await chat({ session_id, content: "again", user_id: "alice" });
   await waitFor(() => appends.length === 1);
   // Marker seeded from the transcript: unchanged triple is not re-recorded.
-  assert.deepEqual(roles(appends[0]), ["user", "assistant"]);
+  assert.deepEqual(roles(appends[0]), ["tools", "user", "assistant"]);
 });
 
 test("resume: request llm is used when the transcript has no config turn", async (t) => {
@@ -276,8 +276,8 @@ test("resume: request llm is used when the transcript has no config turn", async
   await chat({ session_id, content: "again", user_id: "alice" });
   await waitFor(() => appends.length === 1);
   // Pre-config-turn transcript: the resolved triple is recorded once.
-  assert.deepEqual(roles(appends[0]), ["config", "user", "assistant"]);
-  assert.deepEqual(JSON.parse(appends[0].messages[0].content_json), {
+  assert.deepEqual(roles(appends[0]), ["tools", "config", "user", "assistant"]);
+  assert.deepEqual(JSON.parse(appends[0].messages[1].content_json), {
     llm: { api_key: "sk-request", base_url: llmUrl, model: "request-model" },
   });
 });
@@ -306,8 +306,8 @@ test("resume: a config turn with an empty api_key does not override a keyed requ
   await chat({ session_id, content: "again", user_id: "alice" });
   await waitFor(() => appends.length === 1);
   // The recorded triple (all-empty) differs from the resolved one: re-recorded.
-  assert.deepEqual(roles(appends[0]), ["config", "user", "assistant"]);
-  assert.deepEqual(JSON.parse(appends[0].messages[0].content_json), {
+  assert.deepEqual(roles(appends[0]), ["tools", "config", "user", "assistant"]);
+  assert.deepEqual(JSON.parse(appends[0].messages[1].content_json), {
     llm: { api_key: "sk-request", base_url: llmUrl, model: "request-model" },
   });
 });
@@ -349,5 +349,5 @@ test("template LLM changed after the session started: resume keeps the ORIGINAL 
 
   await chat({ session_id, content: "again", user_id: "alice" });
   await waitFor(() => appends.length === 1);
-  assert.deepEqual(roles(appends[0]), ["user", "assistant"]);
+  assert.deepEqual(roles(appends[0]), ["tools", "user", "assistant"]);
 });

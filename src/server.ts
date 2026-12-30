@@ -11,6 +11,11 @@ import { createSessionClient, type TranscriptTurn, type TurnMessageInput } from 
 import { SessionManager, assertOwner, grpcError } from "./session-manager.js";
 import { generateTitle, sanitizeTitle, type TitleGenerator } from "./title.js";
 import { buildTools, NullExecutor, type ToolExecutor } from "./tools.js";
+import { toolDefinitionsJson } from "./tool-definitions.js";
+import {
+  INSTRUCTION_PATH, loadWorkspaceInstructions,
+  renderInstructionsBlock, type InstructionReader, type WorkspaceInstructions,
+} from "./workspace-instructions.js";
 
 interface RuntimeSession {
   sessionId: string;
@@ -37,6 +42,11 @@ interface RuntimeSession {
    * not re-recorded; undefined when nothing has been recorded yet.
    */
   lastRecordedLlm?: string;
+  /** Last workspace-instruction state and transcript digest for this session. */
+  instructions?: WorkspaceInstructions;
+  lastRecordedInstructionsDigest?: string;
+  /** Last recorded model-facing tool definitions JSON. */
+  lastRecordedTools?: string;
 }
 
 function resolveProtoPath(): string {
@@ -77,6 +87,40 @@ function toolResultText(result: unknown): string {  if (result && typeof result 
   return typeof result === "string" ? result : JSON.stringify(result ?? null);
 }
 
+/** Parse the last recorded "tools" context record's declaration JSON. */
+function lastToolDigest(turns: TranscriptTurn[] | undefined): string | undefined {
+  if (!turns) return undefined;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].role !== "tools") continue;
+    try {
+      const parsed = JSON.parse(turns[i].contentJson) as { tools?: unknown };
+      if (parsed && Array.isArray(parsed.tools)) return JSON.stringify(parsed.tools);
+    } catch {
+      // ignore malformed marker
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Parse the last recorded "instructions" context record's digest. */
+function lastInstructionDigest(turns: TranscriptTurn[] | undefined): string | undefined {
+  if (!turns) return undefined;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].role !== "instructions") continue;
+    try {
+      const parsed = JSON.parse(turns[i].contentJson) as { digest?: unknown; status?: unknown; observedBytes?: unknown };
+      if (typeof parsed.status === "string" && typeof parsed.digest === "string") {
+        return `${parsed.status}:${parsed.digest}:${typeof parsed.observedBytes === "number" ? parsed.observedBytes : 0}`;
+      }
+    } catch {
+      // ignore malformed marker
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
 export interface Runtime {
   server: grpc.Server;
   sessions: SessionManager<RuntimeSession>;
@@ -107,6 +151,33 @@ export function createRuntime(
     },
   });
   const sessionClient = createSessionClient(config);
+  const instructionReader: InstructionReader | undefined = executor.readWorkspaceFile
+    ? (sessionId, _ownerId, path) => executor.readWorkspaceFile!(sessionId, path).then((file) => ({
+      ok: true as const,
+      data: file.content,
+      truncated: file.truncated,
+    }))
+    : undefined;
+
+  /**
+   * Model-facing system view for one request: the agent transcript itself is
+   * untouched, while the current workspace instruction block is added as a
+   * named section of the leading system message.
+   */
+  function withInstructionSection(messages: AgentMessage[], state: WorkspaceInstructions | undefined): AgentMessage[] {
+    if (!state || state.status === "missing" || state.status === "unavailable" || state.status === "empty" || !state.content) {
+      return messages;
+    }
+    const section = renderInstructionsBlock(state);
+    const index = messages.findIndex((message) => message.role === "system");
+    if (index < 0) {
+      return [{ role: "system", content: "", sections: { workspaceInstructions: section }, timestamp: Date.now() }, ...messages];
+    }
+    const head = messages[index] as Extract<AgentMessage, { role: "system" }>;
+    const next = messages.slice();
+    next[index] = { ...head, sections: { ...(head.sections ?? {}), workspaceInstructions: section } };
+    return next;
+  }
 
   function resolveLlm(req: { api_key?: string; base_url?: string; model?: string } | undefined): SessionLlmConfig {
     return {
@@ -258,32 +329,41 @@ export function createRuntime(
         // built-in default (pi-ai omits the system message for a falsy value).
         // Same code path for fresh and hydrated (resumed) sessions.
         const systemPrompt = system_prompt || transcriptSystemPrompt;
+        let applyInstructionView: (messages: AgentMessage[]) => AgentMessage[] = (messages) => messages;
         const session = sessions.create(
           user_id,
-          (sessionId) => ({
-            sessionId,
-            llm: resolved,
-            // Only a session that began empty gets an auto title after its
-            // first completed turn; hydrated/history-seeded sessions don't.
-            titlePending: !history,
-            systemPrompt,
-            // Seed the "last recorded" markers from the transcript so an
-            // unchanged prompt/triple is not re-recorded on the next
-            // AppendTurn. A transcript without a config turn leaves the LLM
-            // marker undefined, so the first AppendTurn records the triple.
-            lastRecordedSystemPrompt: transcriptSystemPrompt || undefined,
-            lastRecordedLlm: frozenLlm ? JSON.stringify(frozenLlm) : undefined,
-            agent: new Agent({
-              initialState: {
-                systemPrompt,
-                model,
-                tools: buildTools(executor, sessionId).filter((tool) => !toolNames || toolNames.length === 0 || toolNames.includes(tool.name)),
-                ...(history ? { messages: history } : {}),
-              },
-              streamFn: createStreamFn(resolved),
+          (sessionId) => {
+            const availableTools = buildTools(executor, sessionId).filter((tool) => !toolNames || toolNames.length === 0 || toolNames.includes(tool.name));
+            const state: RuntimeSession = {
               sessionId,
-            }),
-          }),
+              llm: resolved,
+              // Only a session that began empty gets an auto title after its
+              // first completed turn; hydrated/history-seeded sessions don't.
+              titlePending: !history,
+              systemPrompt,
+              // Seed the "last recorded" markers from the transcript so an
+              // unchanged prompt/triple is not re-recorded on the next
+              // AppendTurn. A transcript without a config turn leaves the LLM
+              // marker undefined, so the first AppendTurn records the triple.
+              lastRecordedSystemPrompt: transcriptSystemPrompt || undefined,
+              lastRecordedLlm: frozenLlm ? JSON.stringify(frozenLlm) : undefined,
+              lastRecordedTools: lastToolDigest(markerTurns),
+              lastRecordedInstructionsDigest: lastInstructionDigest(markerTurns),
+              agent: new Agent({
+                initialState: {
+                  systemPrompt,
+                  model,
+                  tools: availableTools,
+                  ...(history ? { messages: history } : {}),
+                },
+                streamFn: createStreamFn(resolved),
+                sessionId,
+              }),
+            };
+            applyInstructionView = (messages) => withInstructionSection(messages, state.instructions);
+            state.agent.prepareRequest = ({ context }) => ({ context: { ...context, messages: applyInstructionView(context.messages) } });
+            return state;
+          },
           session_id || undefined,
         );
         callback(null, { session_id: session.id });
@@ -411,7 +491,21 @@ export function createRuntime(
         }
       });
 
-      const runPrompt = () => agent.prompt(content ?? "");
+      // Read the workspace's root AGENTS.md under the same turn lease that
+      // owns tool execution. A released workspace may be woken here.
+      const supportsWorkspaceRead = Boolean(executor.readWorkspaceFile);
+      const loadInstructions = async () => {
+        const state = await loadWorkspaceInstructions(
+          instructionReader,
+          session.id,
+          session.userId,
+        );
+        session.agent.instructions = state;
+      };
+      const runPrompt = async () => {
+        await loadInstructions();
+        return agent.prompt(content ?? "");
+      };
       const turn = executor instanceof CubeToolExecutor
         ? executor.runTurn(session.id, session.userId, runPrompt, () => agent.abort())
         : runPrompt();
@@ -434,6 +528,35 @@ export function createRuntime(
                 createdAt: turnStartedAt,
               });
               session.agent.lastRecordedSystemPrompt = session.agent.systemPrompt;
+            }
+            // Record the model-facing tool declarations and the workspace
+            // instruction state when they first appear or change. These are
+            // context records (not chat content) consumed by the Context view.
+            const tools = agent.state.tools;
+            const toolsJson = toolDefinitionsJson(tools);
+            if (toolsJson !== session.agent.lastRecordedTools) {
+              turn.push({ role: "tools", contentJson: JSON.stringify({ tools: JSON.parse(toolsJson) }), createdAt: turnStartedAt });
+              session.agent.lastRecordedTools = toolsJson;
+            }
+            if (supportsWorkspaceRead && session.agent.instructions) {
+              const state = session.agent.instructions;
+              const digest = `${state.status}:${state.digest}:${state.observedBytes}`;
+              if (digest !== session.agent.lastRecordedInstructionsDigest) {
+                turn.push({
+                  role: "instructions",
+                  contentJson: JSON.stringify({
+                    label: state.path ? state.path.split("/").pop() : "Instructions",
+                    source: state.path || INSTRUCTION_PATH,
+                    status: state.status,
+                    content: state.content,
+                    digest: state.digest,
+                    maxBytes: state.maxBytes,
+                    observedBytes: state.observedBytes,
+                  }),
+                  createdAt: turnStartedAt,
+                });
+                session.agent.lastRecordedInstructionsDigest = digest;
+              }
             }
             // Persist the session's FROZEN LLM triple as a transcript
             // "config" message whenever it differs from the last one

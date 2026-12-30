@@ -110,3 +110,55 @@ test("Cube executor cancels an in-flight tool call", async () => {
     server.forceShutdown();
   }
 });
+
+test("managed workspace read runs under the active turn lease", async () => {
+  const definition = protoLoader.loadSync(workspaceProtoPath(), { keepCase: true, longs: String, defaults: true, oneofs: true, includeDirs: [fileURLToPath(new URL("../../proto/", import.meta.url))] });
+  const proto = grpc.loadPackageDefinition(definition) as any;
+  const server = new grpc.Server();
+  const calls: Array<Record<string, unknown>> = [];
+  server.addService(proto.sandbox.v3.WorkspaceLifecycleService.service, {
+    beginWorkspaceTask(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
+      calls.push({ method: "begin", ...call.request });
+      callback(null, { lease_token: "lease-1", heartbeat_seconds: 15 });
+    },
+    renewWorkspaceTask(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
+      calls.push({ method: "renew", ...call.request });
+      callback(null, {});
+    },
+    endWorkspaceTask(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
+      calls.push({ method: "end", ...call.request });
+      callback(null, {});
+    },
+    executeWorkspaceTool(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
+      calls.push({ method: "execute", ...call.request });
+      callback(null, { exit_code: 0, stdout: "# agents rules", stderr: "" });
+    },
+  });
+  const port = await new Promise<number>((resolve, reject) =>
+    server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (error, bound) => error ? reject(error) : resolve(bound)));
+  const executor = new CubeToolExecutor(`127.0.0.1:${port}`, "sandbox-only", true);
+  try {
+    await assert.rejects(executor.readWorkspaceFile("sess", "/workspace/AGENTS.md"), /lease is not active/);
+    let read: { content: string; truncated?: boolean } | undefined;
+    await executor.runTurn("sess", "owner", async () => {
+      read = await executor.readWorkspaceFile("sess", "/workspace/AGENTS.md");
+      return undefined;
+    }, () => {});
+    assert.deepEqual(read, { content: "# agents rules" });
+    assert.deepEqual(calls.map((c) => c.method), ["begin", "execute", "end"]);
+    const execute = calls.find((c) => c.method === "execute")!;
+    assert.equal(execute.task_id, calls[0].task_id);
+    assert.equal(execute.lease_token, "lease-1");
+  } finally {
+    executor.close();
+    await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
+  }
+});
+
+function workspaceProtoPath(): string {
+  for (const rel of ["../../proto/sandbox/v3/workspace_lifecycle.proto", "../proto/sandbox/v3/workspace_lifecycle.proto"]) {
+    const candidate = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error("workspace lifecycle proto missing");
+}

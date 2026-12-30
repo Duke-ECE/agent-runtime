@@ -15,6 +15,11 @@ export interface ToolExecutionResult {
 export interface ToolExecutor {
   execute(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string): Promise<ToolExecutionResult>;
   closeSession?(sessionId: string): Promise<void>;
+  /**
+   * Read a workspace file under the active turn lease, when the executor has
+   * one. Returns the text and whether the manager truncated the response.
+   */
+  readWorkspaceFile?(sessionId: string, path: string): Promise<{ content: string; truncated?: boolean }>;
 }
 
 export const SANDBOX_NOT_CONNECTED = "tool execution unavailable: sandbox not connected";
