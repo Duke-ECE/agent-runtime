@@ -10,10 +10,21 @@ option go_package = "github.com/Duke-ECE/protos/gen/go/sandbox/v3;v3";
 // Opt-in durable lifecycle. The legacy SessionSandboxService is unchanged.
 // Only authenticated internal callers may use this service. The gateway derives
 // owner/actor identity from authentication and checks session ownership, ended
-// status and administrator privileges; IDs below are NOT authorization tokens.
+// status, and (for operator-only RPCs) administrator privileges; IDs below are
+// NOT authorization tokens.
 // The manager also validates persisted ownership, closed admission, revisions,
 // leases, quotas and deployment safety caps. Deployment scope is server-owned.
 service WorkspaceLifecycleService {
+  // Gateway-only. The caller verifies ownership of the durable session and
+  // derives owner_id from authentication before binding.
+  rpc BindSessionWorkspace(BindSessionWorkspaceRequest) returns (BindSessionWorkspaceResponse);
+  // Gateway-only account-scoped workspace picker, including for a new chat
+  // that does not yet have a session ID.
+  rpc ListOwnedWorkspaces(ListOwnedWorkspacesRequest) returns (ListOwnedWorkspacesResponse);
+  // Gateway-only owner-scoped sandbox usage. The gateway derives owner_id from
+  // authentication and returns only that owner's data; this is not a
+  // deployment-wide administrator inventory.
+  rpc ListOwnedSandboxes(ListOwnedSandboxesRequest) returns (ListOwnedSandboxesResponse);
   rpc GetWorkspace(GetWorkspaceRequest) returns (GetWorkspaceResponse);
   rpc RequestWorkspaceAction(RequestWorkspaceActionRequest) returns (RequestWorkspaceActionResponse);
   rpc GetWorkspaceOperation(GetWorkspaceOperationRequest) returns (GetWorkspaceOperationResponse);
@@ -21,10 +32,12 @@ service WorkspaceLifecycleService {
   rpc RenewWorkspaceTask(RenewWorkspaceTaskRequest) returns (RenewWorkspaceTaskResponse);
   rpc EndWorkspaceTask(EndWorkspaceTaskRequest) returns (EndWorkspaceTaskResponse);
   rpc ExecuteWorkspaceTool(ExecuteWorkspaceToolRequest) returns (ExecuteWorkspaceToolResponse);
-  // Administrator-only RPCs; gateway verifies admin, manager authenticates the
-  // privileged caller. Runtime service credentials must not grant admin access.
+  // Gateway-only actor-scoped policy RPCs. The gateway passes the authenticated
+  // owner as actor_id; deployment-owned fields stay manager configuration.
   rpc GetWorkspacePolicy(GetWorkspacePolicyRequest) returns (GetWorkspacePolicyResponse);
   rpc UpdateWorkspacePolicy(UpdateWorkspacePolicyRequest) returns (UpdateWorkspacePolicyResponse);
+  // Operator-only RPCs; gateway verifies admin, manager authenticates the
+  // privileged caller. Runtime service credentials must not grant admin access.
   rpc ListWorkspacePolicyRevisions(ListWorkspacePolicyRevisionsRequest) returns (ListWorkspacePolicyRevisionsResponse);
   rpc RollbackWorkspacePolicy(RollbackWorkspacePolicyRequest) returns (RollbackWorkspacePolicyResponse);
   rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
@@ -33,6 +46,36 @@ service WorkspaceLifecycleService {
 message WorkspaceScope {
   string session_id = 1;
   string owner_id = 2;
+}
+
+// Binds a fresh session to an existing workspace of the same owner, or
+// allocates a durable workspace identity if workspace_id is omitted. It does
+// not start compute. An identical retry returns the original binding. An
+// existing binding cannot be reassigned through this RPC.
+message BindSessionWorkspaceRequest {
+  WorkspaceScope scope = 1;
+  string workspace_id = 2;
+}
+
+message BindSessionWorkspaceResponse {
+  string workspace_id = 1;
+}
+
+message ListOwnedWorkspacesRequest {
+  string owner_id = 1;
+  int32 page_size = 2;
+  string page_token = 3; // opaque, scoped to this owner and deployment
+}
+
+message OwnedWorkspace {
+  string workspace_id = 1;
+  string title = 2;
+  google.protobuf.Timestamp last_activity_at = 3;
+}
+
+message ListOwnedWorkspacesResponse {
+  repeated OwnedWorkspace workspaces = 1;
+  string next_page_token = 2;
 }
 
 enum WorkspacePhase {
@@ -82,6 +125,7 @@ message WorkspaceView {
   string error_code = 14; // stable sanitized application code, no cloud body
   bool admission_closed = 15; // terminal for ended sessions
   WorkspacePolicy effective_policy = 16;
+  string workspace_id = 17; // independent ID, absent before workspace creation
 }
 
 message GetWorkspaceRequest { WorkspaceScope scope = 1; }
@@ -93,8 +137,9 @@ enum WorkspaceAction {
   WORKSPACE_ACTION_RESUME = 2;
   WORKSPACE_ACTION_SAVE = 3;
   WORKSPACE_ACTION_RELEASE = 4;
-  // Close admission durably before scheduling save/release. Retry after durable
-  // session end is permitted; new task admission is not. No forced data loss.
+  // Close admission for the requesting session. Shared workspaces remain
+  // available to other bindings. A private workspace may schedule save/release
+  // after its tasks drain. Retry after durable session end is permitted.
   WORKSPACE_ACTION_END_SESSION = 5;
 }
 
@@ -168,6 +213,7 @@ message ExecuteWorkspaceToolRequest {
   string task_id = 2;
   string lease_token = 3;
   int64 timeout_seconds = 4;
+  string permission_mode = 9; // read-only | workspace-write; empty = workspace-write
   oneof tool {
     ReadTool read = 5;
     WriteTool write = 6;
@@ -216,6 +262,10 @@ message WorkspacePolicy {
   int64 incomplete_upload_retention_hours = 25;
   int64 reconcile_interval_seconds = 26;
   int64 ui_poll_interval_seconds = 27;
+  // Deployment-wide limit on retained instances, including creating and
+  // sleeping instances. Zero is unlimited. Omission in an update preserves
+  // the existing setting.
+  optional int64 max_allocated_instances = 28;
 }
 message WorkspacePolicyRevision {
   int64 revision = 1;
@@ -230,13 +280,13 @@ message WorkspacePolicyBound {
   int64 maximum = 3;
   string constraint_code = 4; // additional cross-field validation identifier
 }
-message GetWorkspacePolicyRequest { string actor_id = 1; }
+message GetWorkspacePolicyRequest { string actor_id = 1; } // authenticated owner/actor
 message GetWorkspacePolicyResponse {
   WorkspacePolicyRevision current = 1;
   repeated WorkspacePolicyBound bounds = 2;
 }
 message UpdateWorkspacePolicyRequest {
-  string actor_id = 1;
+  string actor_id = 1; // authenticated owner/actor
   string request_id = 2;
   int64 expected_revision = 3;
   WorkspacePolicy policy = 4;
@@ -268,4 +318,63 @@ message ListWorkspacesRequest {
 message ListWorkspacesResponse {
   repeated WorkspaceView workspaces = 1;
   string next_page_token = 2;
+  // One row per workspace. An absent instance ID means no current allocation
+  // is recorded; an unknown phase still needs operator attention.
+  repeated WorkspaceInventoryEntry entries = 3;
+}
+
+// Administrator inventory only. The provider ID is an identifier, never an
+// authorization credential. Session-scoped status is still WorkspaceView.
+message WorkspaceInventoryEntry {
+  WorkspaceView workspace = 1;
+  string instance_id = 2;
+  google.protobuf.Timestamp run_started_at = 3;
+  google.protobuf.Timestamp paused_at = 4;
+  repeated WorkspaceSessionBinding sessions = 5;
+}
+
+message WorkspaceSessionBinding {
+  string session_id = 1;
+  google.protobuf.Timestamp ended_at = 2;
+  // True when the manager has closed this session's sandbox admission.
+  bool admission_closed = 3;
+  // Optional owner-facing chat title supplied by the gateway. Manager
+  // responses leave this unset.
+  string title = 4;
+}
+
+message ListOwnedSandboxesRequest {
+  string owner_id = 1;
+  int32 page_size = 2;
+  string page_token = 3; // opaque workspace-ID cursor, scoped to this owner
+}
+
+// Owner-facing sandbox row. Provider identifiers and deployment-wide inventory
+// metadata are not part of this projection.
+message OwnedSandbox {
+  WorkspaceView workspace = 1;
+  repeated WorkspaceSessionBinding sessions = 2;
+  string title = 3; // display title supplied by the gateway; may be empty
+}
+
+message ListOwnedSandboxesResponse {
+  repeated OwnedSandbox entries = 1;
+  string next_page_token = 2;
+}
+
+message SandboxUsageCounts {
+  int64 current = 1;
+  int64 running = 2;
+  int64 sleeping = 3;
+  int64 transitioning = 4;
+  int64 needs_inspection = 5;
+  int64 files_saved = 6;
+  int64 active_tasks = 7;
+}
+
+// Gateway response for GET /api/sandboxes/usage. The gateway fills owner-facing
+// titles and counts from the manager's owner-scoped sandbox listing.
+message OwnedSandboxUsage {
+  repeated OwnedSandbox entries = 1;
+  SandboxUsageCounts counts = 2;
 }

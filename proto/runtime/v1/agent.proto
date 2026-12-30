@@ -8,6 +8,7 @@ option go_package = "github.com/Duke-ECE/protos/gen/go/runtime/v1;v1";
 // the web backend proxies browser traffic (HTTP/SSE) to this service.
 service AgentService {
   rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+  rpc SetSessionPermission(SetSessionPermissionRequest) returns (SetSessionPermissionResponse);
   rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc Chat(ChatRequest) returns (stream ChatResponse);
@@ -24,6 +25,7 @@ message CreateSessionRequest {
   repeated string tools = 5;  // optional; empty = all built-in tools
                               // (read, write, bash, edit); unknown names are
                               // rejected with INVALID_ARGUMENT
+  string permission_mode = 6; // read-only | workspace-write; empty = workspace-write
 }
 
 // LlmConfig points at any OpenAI-compatible endpoint.
@@ -31,11 +33,23 @@ message LlmConfig {
   string api_key = 1;
   string base_url = 2;  // e.g. "https://api.openai.com/v1"
   string model = 3;     // e.g. "gpt-4o-mini"
+  string thinking_mode = 4;  // off|low|high|max|provider_default; empty = legacy default
 }
 
 message CreateSessionResponse {
   string session_id = 1;
 }
+
+// Switches the live session's file-access mode. The gateway applies the switch
+// here and persists it in the session-manager; a session that is not live is a
+// no-op because the next CreateSession supplies the stored mode.
+message SetSessionPermissionRequest {
+  string session_id = 1;
+  string user_id = 2;        // ownership enforced when set
+  string permission_mode = 3; // read-only | workspace-write
+}
+
+message SetSessionPermissionResponse {}
 
 message EndSessionRequest {
   string session_id = 1;
@@ -56,6 +70,7 @@ message ChatRequest {
   string session_id = 1;
   string content = 2;
   string user_id = 3;  // ownership enforced when set
+  string thinking_mode = 4;  // empty = session mode; off = disable for this turn only
 }
 
 message Session {

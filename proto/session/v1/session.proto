@@ -19,12 +19,15 @@ service SessionService {
   rpc AppendTurn(AppendTurnRequest) returns (AppendTurnResponse);
   rpc GetTranscript(GetTranscriptRequest) returns (GetTranscriptResponse);
   rpc SetTitle(SetTitleRequest) returns (SetTitleResponse);
+  rpc SetPermission(SetPermissionRequest) returns (SetPermissionResponse);
 }
 
 message CreateSessionRequest {
   string user_id = 1;  // required; becomes the session owner
   string llm_model = 2;  // informational, for display in the console
   string agent_id = 3;  // optional; the agent template this session runs
+  string thinking_mode = 4;  // resolved mode frozen at admission; empty = legacy default
+  string permission_mode = 5;  // read-only | workspace-write; empty = workspace-write
 }
 
 message CreateSessionResponse {
@@ -112,6 +115,19 @@ message SetTitleResponse {
   Session session = 1;
 }
 
+// SetPermission switches the session's file-access mode. The owner passes
+// user_id; a service-token caller may also use it. Ended sessions refuse the
+// switch because they can no longer accept turns.
+message SetPermissionRequest {
+  string session_id = 1;
+  string permission_mode = 2;  // read-only | workspace-write
+  string user_id = 3;          // owner path; empty requires a service token
+}
+
+message SetPermissionResponse {
+  Session session = 1;
+}
+
 message Session {
   string id = 1;
   string user_id = 2;
@@ -122,6 +138,8 @@ message Session {
   string ended_at = 7;  // RFC 3339, empty unless ended
   string title = 8;  // optional display title
   string agent_id = 9;  // optional; the agent template this session runs
+  string thinking_mode = 10;  // frozen effective mode; empty for legacy sessions
+  string permission_mode = 11;  // read-only | workspace-write; empty for legacy sessions
 }
 
 message TurnMessage {

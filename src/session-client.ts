@@ -41,14 +41,14 @@ export interface TranscriptResult {
 const GET_TRANSCRIPT_TIMEOUT_MS = 5_000;
 
 /**
- * Client for session-manager (session.v1.SessionService). AppendTurn and
- * SetTitle are fire-and-log: a failure is warned about but never surfaced to
- * the chat path. GetTranscript backs CreateSession hydration and is fail-open
+ * Client for session-manager (session.v1.SessionService). AppendTurn confirms
+ * persistence before chat completion. SetTitle is fire-and-log.
+ * GetTranscript backs CreateSession hydration and is fail-open
  * too: any error resolves to null so a session can always start with empty
  * history.
  */
 export interface SessionClient {
-  appendTurn(sessionId: string, userId: string, messages: TurnMessageInput[]): void;
+  appendTurn(sessionId: string, userId: string, messages: TurnMessageInput[]): Promise<void>;
   setTitle(sessionId: string, title: string): void;
   getTranscript(sessionId: string, window?: TranscriptWindow): Promise<TranscriptResult | null>;
 }
@@ -57,6 +57,7 @@ interface SessionServiceClient {
   appendTurn(
     req: unknown,
     metadata: grpc.Metadata,
+    options: grpc.CallOptions,
     callback: (err: grpc.ServiceError | null, res: unknown) => void,
   ): void;
   setTitle(
@@ -124,16 +125,15 @@ export function createSessionClient(config: ServiceConfig): SessionClient | unde
           created_at: m.createdAt.toISOString(),
         })),
       };
-      try {
-        getClient().appendTurn(request, metadata, (err) => {
-          if (err) console.warn(`session-manager AppendTurn failed for ${sessionId}: ${err.message}`);
+      return new Promise<void>((resolve, reject) => {
+        getClient().appendTurn(request, metadata, { deadline: Date.now() + 5_000 }, (err) => {
+          if (err) reject(err);
+          else resolve();
         });
-      } catch (err) {
-        console.warn(`session-manager AppendTurn failed for ${sessionId}:`, err);
-      }
+      });
     },
 
-    // Fire-and-log like AppendTurn: a title is cosmetic, so failures only warn.
+    // Titles are cosmetic, so failures only warn.
     setTitle(sessionId, title) {
       const metadata = new grpc.Metadata();
       if (config.serviceToken) metadata.set("x-service-token", config.serviceToken);

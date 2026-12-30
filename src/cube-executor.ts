@@ -5,6 +5,7 @@ import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import type { ToolExecutionResult, ToolExecutor } from "./tools.js";
 import { withWorkspaceTurn } from "./workspace-turn.js";
+import type { PermissionMode } from "./permissions.js";
 
 type UnaryCallback = (error: grpc.ServiceError | null, response: Record<string, unknown>) => void;
 type UnaryMethod = (request: Record<string, unknown>, metadata: grpc.Metadata, options: grpc.CallOptions, callback: UnaryCallback) => grpc.ClientUnaryCall;
@@ -154,18 +155,25 @@ export class CubeToolExecutor implements ToolExecutor {
     return String(response.stdout ?? "");
   }
 
-  async execute(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string): Promise<ToolExecutionResult> {
+  async execute(
+    tool: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    sessionId?: string,
+    permissionMode?: PermissionMode,
+  ): Promise<ToolExecutionResult> {
     if (!sessionId) return { ok: false, error: "session id is required for sandbox tools" };
     try {
       const payload = toolPayload(tool, args);
+      const mode = permissionMode ? { permission_mode: permissionMode } : {};
       let response: Record<string, unknown>;
       if (this.managed) {
         const turn = this.turns.get(sessionId);
         if (!turn) return { ok: false, error: "sandbox task lease is not active" };
-        response = await unary(this.client, "executeWorkspaceTool", { ...turn, ...payload }, signal, this.serviceToken);
+        response = await unary(this.client, "executeWorkspaceTool", { ...turn, ...mode, ...payload }, signal, this.serviceToken);
       } else {
         await unary(this.client, "ensureSessionSandbox", { session_id: sessionId }, signal, this.serviceToken);
-        response = await unary(this.client, "executeTool", { session_id: sessionId, ...payload }, signal, this.serviceToken);
+        response = await unary(this.client, "executeTool", { session_id: sessionId, ...mode, ...payload }, signal, this.serviceToken);
       }
       const exitCode = Number(response.exit_code ?? 0);
       const stdout = String(response.stdout ?? "");

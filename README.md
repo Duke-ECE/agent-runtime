@@ -35,7 +35,9 @@ session; unknown sessions yield `NOT_FOUND`. A reaper runs every minute and
 removes sessions idle longer than `SESSION_TTL_MINUTES`.
 
 When `SESSION_MANAGER_ADDR` is set, each completed Chat turn is written through
-to session-manager via `session.v1.AppendTurn` (fire-and-log). If `CreateSession`
+to session-manager via `session.v1.AppendTurn` before sending `done`. If the
+append cannot be confirmed, the stream reports an error and the next request
+reloads the live session from durable history. If `CreateSession`
 then arrives with a caller-provided `session_id` that is not live in memory
 (e.g. after a runtime restart), the runtime fetches the durable transcript via
 `session.v1.GetTranscript` (token-only, `x-service-token` metadata) and seeds

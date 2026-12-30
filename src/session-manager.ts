@@ -99,6 +99,11 @@ export class SessionManager<TAgent> {
     this.options.destroyAgent?.(session.agent);
   }
 
+  /** Drop a stale live session so the next request can hydrate durable history. */
+  discard(session: Session<TAgent>): void {
+    if (this.sessions.get(session.id) === session) this.sessions.delete(session.id);
+  }
+
   list(): Session<TAgent>[] {
     return [...this.sessions.values()];
   }

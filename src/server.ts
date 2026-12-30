@@ -11,42 +11,34 @@ import { createSessionClient, type TranscriptTurn, type TurnMessageInput } from 
 import { SessionManager, assertOwner, grpcError } from "./session-manager.js";
 import { generateTitle, sanitizeTitle, type TitleGenerator } from "./title.js";
 import { buildTools, NullExecutor, type ToolExecutor } from "./tools.js";
-import { toolDefinitionsJson } from "./tool-definitions.js";
 import {
-  INSTRUCTION_PATH, loadWorkspaceInstructions,
+  parsePermissionMode, permissionPolicyText, toolsForPermission, type PermissionMode,
+} from "./permissions.js";
+import { buildTurnTranscript, type TurnMarkers } from "./turn-transcript.js";
+import {
+  loadWorkspaceInstructions,
   renderInstructionsBlock, type InstructionReader, type WorkspaceInstructions,
 } from "./workspace-instructions.js";
 
-interface RuntimeSession {
+interface RuntimeSession extends TurnMarkers {
   sessionId: string;
   agent: Agent;
   llm: SessionLlmConfig;
   /** True until the first completed Chat turn has been offered a generated title. */
   titlePending: boolean;
+  turnInProgress?: boolean;
   /**
    * The system prompt the live agent runs with: the CreateSession request's
    * system_prompt when non-empty, else the transcript's last recorded system
    * message, else "" (none). Also what AppendTurn considers "current".
    */
   systemPrompt: string;
-  /**
-   * Last system prompt recorded in the durable transcript. Seeded from the
-   * transcript's last system message during hydration so an unchanged prompt
-   * is not re-recorded; undefined when nothing has been recorded yet.
-   */
-  lastRecordedSystemPrompt?: string;
-  /**
-   * JSON of the last LLM triple recorded in the durable transcript as a
-   * "config" turn (`{api_key, base_url, model}`). Seeded from the
-   * transcript's last config turn during hydration so an unchanged triple is
-   * not re-recorded; undefined when nothing has been recorded yet.
-   */
-  lastRecordedLlm?: string;
-  /** Last workspace-instruction state and transcript digest for this session. */
   instructions?: WorkspaceInstructions;
-  lastRecordedInstructionsDigest?: string;
-  /** Last recorded model-facing tool definitions JSON. */
-  lastRecordedTools?: string;
+  /** File-access preset for this live session. */
+  permissionMode: PermissionMode;
+  /** Agent-template tool whitelist; empty/absent means all built-ins. */
+  toolNames?: string[];
+
 }
 
 function resolveProtoPath(): string {
@@ -161,21 +153,30 @@ export function createRuntime(
 
   /**
    * Model-facing system view for one request: the agent transcript itself is
-   * untouched, while the current workspace instruction block is added as a
-   * named section of the leading system message.
+   * untouched, while the current workspace instruction block and file-access
+   * policy are added as named sections of the leading system message.
    */
-  function withInstructionSection(messages: AgentMessage[], state: WorkspaceInstructions | undefined): AgentMessage[] {
-    if (!state || state.status === "missing" || state.status === "unavailable" || state.status === "empty" || !state.content) {
-      return messages;
+  function withRequestSections(
+    messages: AgentMessage[],
+    instructions: WorkspaceInstructions | undefined,
+    permissionMode: PermissionMode,
+  ): AgentMessage[] {
+    const sections: Record<string, string> = {
+      fileAccess: permissionPolicyText(permissionMode),
+    };
+    if (instructions && instructions.content
+      && instructions.status !== "missing"
+      && instructions.status !== "unavailable"
+      && instructions.status !== "empty") {
+      sections.workspaceInstructions = renderInstructionsBlock(instructions);
     }
-    const section = renderInstructionsBlock(state);
     const index = messages.findIndex((message) => message.role === "system");
     if (index < 0) {
-      return [{ role: "system", content: "", sections: { workspaceInstructions: section }, timestamp: Date.now() }, ...messages];
+      return [{ role: "system", content: "", sections, timestamp: Date.now() }, ...messages];
     }
     const head = messages[index] as Extract<AgentMessage, { role: "system" }>;
     const next = messages.slice();
-    next[index] = { ...head, sections: { ...(head.sections ?? {}), workspaceInstructions: section } };
+    next[index] = { ...head, sections: { ...(head.sections ?? {}), ...sections } };
     return next;
   }
 
@@ -200,15 +201,24 @@ export function createRuntime(
 
   const service: grpc.UntypedServiceImplementation = {
     async createSession(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
-      const { user_id, session_id, llm, system_prompt, tools: toolNames } = call.request as {
+      const { user_id, session_id, llm, system_prompt, tools: toolNames, permission_mode } = call.request as {
         user_id?: string;
         session_id?: string;
         llm?: { api_key?: string; base_url?: string; model?: string };
         system_prompt?: string;
         tools?: string[];
+        permission_mode?: string;
       };
       if (!user_id) {
         callback(grpcError(grpc.status.INVALID_ARGUMENT, "user_id is required") as grpc.ServiceError, null);
+        return;
+      }
+      const permissionMode = parsePermissionMode(permission_mode);
+      if (!permissionMode) {
+        callback(
+          grpcError(grpc.status.INVALID_ARGUMENT, `unknown permission_mode: ${permission_mode}`) as grpc.ServiceError,
+          null,
+        );
         return;
       }
       // Optional tool whitelist: empty/absent = all built-ins; unknown names
@@ -333,7 +343,11 @@ export function createRuntime(
         const session = sessions.create(
           user_id,
           (sessionId) => {
-            const availableTools = buildTools(executor, sessionId).filter((tool) => !toolNames || toolNames.length === 0 || toolNames.includes(tool.name));
+            const availableTools = toolsForPermission(
+              buildTools(executor, sessionId, permissionMode),
+              toolNames,
+              permissionMode,
+            );
             const state: RuntimeSession = {
               sessionId,
               llm: resolved,
@@ -341,6 +355,8 @@ export function createRuntime(
               // first completed turn; hydrated/history-seeded sessions don't.
               titlePending: !history,
               systemPrompt,
+              permissionMode,
+              toolNames,
               // Seed the "last recorded" markers from the transcript so an
               // unchanged prompt/triple is not re-recorded on the next
               // AppendTurn. A transcript without a config turn leaves the LLM
@@ -360,13 +376,55 @@ export function createRuntime(
                 sessionId,
               }),
             };
-            applyInstructionView = (messages) => withInstructionSection(messages, state.instructions);
+            applyInstructionView = (messages) => withRequestSections(messages, state.instructions, state.permissionMode);
             state.agent.prepareRequest = ({ context }) => ({ context: { ...context, messages: applyInstructionView(context.messages) } });
             return state;
           },
           session_id || undefined,
         );
         callback(null, { session_id: session.id });
+      } catch (err) {
+        callback(err as grpc.ServiceError, null);
+      }
+    },
+
+    setSessionPermission(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
+      const { session_id, user_id, permission_mode } = call.request as {
+        session_id?: string;
+        user_id?: string;
+        permission_mode?: string;
+      };
+      const permissionMode = parsePermissionMode(permission_mode);
+      if (!permissionMode) {
+        callback(grpcError(grpc.status.INVALID_ARGUMENT, "unknown permission_mode") as grpc.ServiceError, null);
+        return;
+      }
+      let session;
+      try {
+        session = sessions.get(session_id ?? "");
+      } catch (err) {
+        // Not live: the durable record is the source of truth and the next
+        // CreateSession supplies the stored mode. A switch is therefore a
+        // no-op here rather than an error.
+        if ((err as grpc.ServiceError).code === grpc.status.NOT_FOUND) {
+          callback(null, {});
+          return;
+        }
+        callback(err as grpc.ServiceError, null);
+        return;
+      }
+      try {
+        assertOwner(session, user_id);
+        if (session.agent.turnInProgress || session.agent.agent.state.isStreaming) {
+          throw grpcError(grpc.status.FAILED_PRECONDITION, "cannot switch permission during a chat turn");
+        }
+        session.agent.agent.state.tools = toolsForPermission(
+          buildTools(executor, session.id, permissionMode),
+          session.agent.toolNames,
+          permissionMode,
+        );
+        session.agent.permissionMode = permissionMode;
+        callback(null, {});
       } catch (err) {
         callback(err as grpc.ServiceError, null);
       }
@@ -413,7 +471,7 @@ export function createRuntime(
         return;
       }
       const { agent, llm } = session.agent;
-      if (agent.state.isStreaming) {
+      if (session.agent.turnInProgress || agent.state.isStreaming) {
         failStream(
           call,
           grpcError(grpc.status.FAILED_PRECONDITION, "session already has a chat turn in progress"),
@@ -430,6 +488,10 @@ export function createRuntime(
         call.end();
         return;
       }
+      session.agent.turnInProgress = true;
+      const originalMessages = agent.state.messages.slice();
+      const abort = () => agent.abort();
+      call.once("cancelled", abort);
       sessions.touch(session.id);
       // A turn's user message is stamped when the request starts and its
       // assistant message when the completed turn is written. Persisting both
@@ -504,94 +566,32 @@ export function createRuntime(
       };
       const runPrompt = async () => {
         await loadInstructions();
-        return agent.prompt(content ?? "");
+        if (!call.cancelled) await agent.prompt(content ?? "");
       };
       const turn = executor instanceof CubeToolExecutor
         ? executor.runTurn(session.id, session.userId, runPrompt, () => agent.abort())
         : runPrompt();
       turn
-        .then(() => {
+        .then(async () => {
           // Skip the write-through on error/abort turns and on client disconnect.
           if (!turnFailed && !call.cancelled) {
-            call.write({ done: { input_tokens: inputTokens, output_tokens: outputTokens } });
-            const now = new Date();
-            const turn: TurnMessageInput[] = [];
-            // Persist the session's current system prompt as a transcript
-            // "system" message whenever it differs from the last one recorded
-            // (first turn of a fresh session, or a changed prompt after a
-            // resume). AppendTurn is fire-and-log, so the marker is updated
-            // optimistically. An empty prompt is never recorded.
-            if (session.agent.systemPrompt && session.agent.systemPrompt !== session.agent.lastRecordedSystemPrompt) {
-              turn.push({
-                role: "system",
-                contentJson: JSON.stringify({ content: session.agent.systemPrompt }),
-                createdAt: turnStartedAt,
-              });
-              session.agent.lastRecordedSystemPrompt = session.agent.systemPrompt;
-            }
-            // Record the model-facing tool declarations and the workspace
-            // instruction state when they first appear or change. These are
-            // context records (not chat content) consumed by the Context view.
-            const tools = agent.state.tools;
-            const toolsJson = toolDefinitionsJson(tools);
-            if (toolsJson !== session.agent.lastRecordedTools) {
-              turn.push({ role: "tools", contentJson: JSON.stringify({ tools: JSON.parse(toolsJson) }), createdAt: turnStartedAt });
-              session.agent.lastRecordedTools = toolsJson;
-            }
-            if (supportsWorkspaceRead && session.agent.instructions) {
-              const state = session.agent.instructions;
-              const digest = `${state.status}:${state.digest}:${state.observedBytes}`;
-              if (digest !== session.agent.lastRecordedInstructionsDigest) {
-                turn.push({
-                  role: "instructions",
-                  contentJson: JSON.stringify({
-                    label: state.path ? state.path.split("/").pop() : "Instructions",
-                    source: state.path || INSTRUCTION_PATH,
-                    status: state.status,
-                    content: state.content,
-                    digest: state.digest,
-                    maxBytes: state.maxBytes,
-                    observedBytes: state.observedBytes,
-                  }),
-                  createdAt: turnStartedAt,
-                });
-                session.agent.lastRecordedInstructionsDigest = digest;
+            const { turn, markers } = buildTurnTranscript(session.agent, {
+              startedAt: turnStartedAt, content: content ?? "", assistantText, inputTokens,
+              outputTokens, toolMessages, supportsWorkspaceRead,
+            });
+            if (sessionClient) {
+              try {
+                await sessionClient.appendTurn(session.id, session.userId, turn);
+              } catch (error) {
+                sessions.discard(session);
+                console.warn(`session-manager AppendTurn failed for ${session.id}:`, error);
+                throw new Error("Could not confirm this turn was saved. Check the chat history before retrying.");
               }
+              Object.assign(session.agent, markers);
             }
-            // Persist the session's FROZEN LLM triple as a transcript
-            // "config" message whenever it differs from the last one
-            // recorded (first turn of a fresh session, or a pre-config-turn
-            // transcript resumed with a different resolution). Placed after
-            // the system message, before the user message. The triple is
-            // recorded faithfully as-is — api_key may be "" (no key
-            // resolved); AppendTurn is fire-and-log, so the marker is
-            // updated optimistically.
-            const llmSnapshot = {
-              api_key: session.agent.llm.apiKey ?? "",
-              base_url: session.agent.llm.baseUrl,
-              model: session.agent.llm.model,
-            };
-            const llmJson = JSON.stringify(llmSnapshot);
-            if (llmJson !== session.agent.lastRecordedLlm) {
-              turn.push({ role: "config", contentJson: JSON.stringify({ llm: llmSnapshot }), createdAt: turnStartedAt });
-              session.agent.lastRecordedLlm = llmJson;
+            if (!call.cancelled) {
+              call.write({ done: { input_tokens: inputTokens, output_tokens: outputTokens } });
             }
-            turn.push({ role: "user", contentJson: JSON.stringify({ content: content ?? "" }), createdAt: turnStartedAt });
-            if (assistantText) {
-              // Persist the turn's token usage (the same counts sent in the
-              // SSE done frame) next to the assistant text so the console can
-              // show historical usage; the key is omitted when the provider
-              // reported none.
-              const payload: { content: string; usage?: { input_tokens: number; output_tokens: number } } = {
-                content: assistantText,
-              };
-              if (inputTokens > 0 || outputTokens > 0) {
-                payload.usage = { input_tokens: inputTokens, output_tokens: outputTokens };
-              }
-              turn.push({ role: "assistant", contentJson: JSON.stringify(payload), createdAt: now });
-            }
-            turn.push(...toolMessages);
-            sessionClient?.appendTurn(session.id, session.userId, turn);
             // Auto session title: only the first completed turn of a session
             // that began empty. Fire-and-log — detached from the chat stream,
             // and any failure (LLM or session-manager) only warns.
@@ -615,18 +615,23 @@ export function createRuntime(
                 })
                 .catch((err: unknown) => console.warn(`title generation failed for ${session.id}:`, err));
             }
+          } else {
+            agent.state.messages = originalMessages;
           }
           call.end();
         })
         .catch((err: unknown) => {
+          agent.state.messages = originalMessages;
           try {
-            call.write({ error: { message: err instanceof Error ? err.message : String(err), retryable: false } });
+            if (!call.cancelled) call.write({ error: { message: err instanceof Error ? err.message : String(err), retryable: false } });
           } finally {
             call.end();
           }
         })
         .finally(() => {
+          call.removeListener("cancelled", abort);
           unsubscribe();
+          session.agent.turnInProgress = false;
           sessions.touch(session.id);
         });
     },

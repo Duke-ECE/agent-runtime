@@ -1,5 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type, type TSchema } from "typebox";
+import type { PermissionMode } from "./permissions.js";
 
 export interface ToolExecutionResult {
   ok: boolean;
@@ -13,7 +14,13 @@ export interface ToolExecutionResult {
  * NullExecutor; a sandbox-backed executor plugs in here later.
  */
 export interface ToolExecutor {
-  execute(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string): Promise<ToolExecutionResult>;
+  execute(
+    tool: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    sessionId?: string,
+    permissionMode?: PermissionMode,
+  ): Promise<ToolExecutionResult>;
   closeSession?(sessionId: string): Promise<void>;
   /**
    * Read a workspace file under the active turn lease, when the executor has
@@ -27,7 +34,13 @@ export const SANDBOX_NOT_CONNECTED = "tool execution unavailable: sandbox not co
 /** Every tool call fails with a fixed error so the agent loop continues and
  * the LLM can tell the user that tools are unavailable. */
 export class NullExecutor implements ToolExecutor {
-  async execute(_tool: string, _args: Record<string, unknown>, _signal?: AbortSignal, _sessionId?: string): Promise<ToolExecutionResult> {
+  async execute(
+    _tool: string,
+    _args: Record<string, unknown>,
+    _signal?: AbortSignal,
+    _sessionId?: string,
+    _permissionMode?: PermissionMode,
+  ): Promise<ToolExecutionResult> {
     return { ok: false, error: SANDBOX_NOT_CONNECTED };
   }
 }
@@ -38,6 +51,7 @@ function bridgedTool<T extends TSchema>(
   parameters: T,
   executor: ToolExecutor,
   sessionId?: string,
+  permissionMode?: PermissionMode,
 ): AgentTool<T> {
   return {
     name,
@@ -45,7 +59,7 @@ function bridgedTool<T extends TSchema>(
     description,
     parameters,
     execute: async (_toolCallId, params, signal) => {
-      const result = await executor.execute(name, params as Record<string, unknown>, signal, sessionId);
+      const result = await executor.execute(name, params as Record<string, unknown>, signal, sessionId, permissionMode);
       // pi convention: throw on failure; the agent reports it to the LLM as a
       // tool error (isError: true) and the loop continues.
       if (!result.ok) {
@@ -92,7 +106,7 @@ const editSchema = Type.Object({
   ),
 });
 
-export function buildTools(executor: ToolExecutor, sessionId?: string): AgentTool[] {
+export function buildTools(executor: ToolExecutor, sessionId?: string, permissionMode?: PermissionMode): AgentTool[] {
   return [
     bridgedTool(
       "read",
@@ -100,6 +114,7 @@ export function buildTools(executor: ToolExecutor, sessionId?: string): AgentToo
       readSchema,
       executor,
       sessionId,
+      permissionMode,
     ),
     bridgedTool(
       "write",
@@ -107,6 +122,7 @@ export function buildTools(executor: ToolExecutor, sessionId?: string): AgentToo
       writeSchema,
       executor,
       sessionId,
+      permissionMode,
     ),
     bridgedTool(
       "bash",
@@ -114,6 +130,7 @@ export function buildTools(executor: ToolExecutor, sessionId?: string): AgentToo
       bashSchema,
       executor,
       sessionId,
+      permissionMode,
     ),
     bridgedTool(
       "edit",
@@ -121,6 +138,7 @@ export function buildTools(executor: ToolExecutor, sessionId?: string): AgentToo
       editSchema,
       executor,
       sessionId,
+      permissionMode,
     ),
   ];
 }

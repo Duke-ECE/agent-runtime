@@ -72,7 +72,7 @@ test("Cube executor binds one session and maps all four tools", async () => {
   const port = await new Promise<number>((resolve, reject) => server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (error, bound) => error ? reject(error) : resolve(bound)));
   const executor = new CubeToolExecutor(`127.0.0.1:${port}`);
   try {
-    assert.deepEqual(await executor.execute("read", { path: "a.txt", offset: 2, limit: 3 }, undefined, "sess-test"), { ok: true, output: "file body" });
+    assert.deepEqual(await executor.execute("read", { path: "a.txt", offset: 2, limit: 3 }, undefined, "sess-test", "read-only"), { ok: true, output: "file body" });
     assert.deepEqual(await executor.execute("write", { path: "a.txt", content: "new" }, undefined, "sess-test"), { ok: true, output: "Wrote a.txt" });
     assert.deepEqual(await executor.execute("bash", { command: "echo ok", timeout: 5 }, undefined, "sess-test"), { ok: true, output: "ok" });
     assert.deepEqual(await executor.execute("edit", { path: "a.txt", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }, undefined, "sess-test"), { ok: true, output: "Edited a.txt" });
@@ -80,6 +80,7 @@ test("Cube executor binds one session and maps all four tools", async () => {
     assert.equal(calls.filter((call) => call.method === "ensure").length, 4);
     assert.ok(calls.every((call) => call.session_id === "sess-test"));
     assert.deepEqual((calls.find((call) => call.read)!.read as Record<string, unknown>), { path: "a.txt", offset_lines: "1", limit_lines: "3" });
+    assert.equal(calls.find((call) => call.read)!.permission_mode, "read-only");
     assert.equal((calls.find((call) => call.edit)!.edit as { edits: unknown[] }).edits.length, 2);
   } finally {
     executor.close();

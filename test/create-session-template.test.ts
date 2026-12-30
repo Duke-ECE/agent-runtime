@@ -102,6 +102,34 @@ test("CreateSession filters tools to the requested whitelist", async (t) => {
   );
 });
 
+test("CreateSession with read-only exposes only read from the whitelist", async (t) => {
+  const { runtime, createSession } = await setup(t);
+
+  const created = await createSession({
+    user_id: "alice",
+    tools: ["read", "write", "bash", "edit"],
+    permission_mode: "read-only",
+  });
+  assert.deepEqual(
+    agentState(runtime, created.session_id).tools.map((tool) => tool.name),
+    ["read"],
+  );
+});
+
+test("CreateSession rejects an unknown permission_mode", async (t) => {
+  const { runtime, createSession } = await setup(t);
+
+  await assert.rejects(
+    createSession({ user_id: "alice", permission_mode: "full-access" }),
+    (err: unknown) => {
+      assert.equal((err as grpc.ServiceError).code, grpc.status.INVALID_ARGUMENT);
+      assert.match(err instanceof Error ? err.message : String(err), /unknown permission_mode/);
+      return true;
+    },
+  );
+  assert.equal(runtime.sessions.list().length, 0);
+});
+
 test("CreateSession rejects unknown tool names with INVALID_ARGUMENT", async (t) => {
   const { runtime, createSession } = await setup(t);
 

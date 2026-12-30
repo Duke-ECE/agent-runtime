@@ -117,7 +117,7 @@ interface AppendCall {
   token?: string;
 }
 
-async function startFakeSessionManager(): Promise<{
+async function startFakeSessionManager(appendStatus?: grpc.status): Promise<{
   addr: string;
   appends: AppendCall[];
   close: () => Promise<void>;
@@ -136,7 +136,8 @@ async function startFakeSessionManager(): Promise<{
     appendTurn(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
       const token = call.metadata.get("x-service-token")[0];
       appends.push({ ...call.request, token: typeof token === "string" ? token : undefined });
-      callback(null, {});
+      if (appendStatus) callback({ code: appendStatus, message: "storage unavailable" }, null);
+      else callback(null, {});
     },
   });
   const port = await new Promise<number>((resolve, reject) => {
@@ -156,10 +157,10 @@ async function startFakeSessionManager(): Promise<{
 async function setup(
   t: import("node:test").TestContext,
   script: (requestIndex: number) => LlmReply,
-  opts: { withSessionManager: boolean },
+  opts: { withSessionManager: boolean; appendStatus?: grpc.status },
 ): Promise<{ chat: (req: unknown) => Promise<any[]>; sessionId: string; appends: AppendCall[] }> {
   const llm = await startFakeLlm(script);
-  const sessionManager = opts.withSessionManager ? await startFakeSessionManager() : undefined;
+  const sessionManager = opts.withSessionManager ? await startFakeSessionManager(opts.appendStatus) : undefined;
 
   const config: ServiceConfig = {
     port: 0,
@@ -334,4 +335,20 @@ test("chat works with SESSION_MANAGER_ADDR unset", async (t) => {
   const events = await chat({ session_id: sessionId, content: "hi", user_id: "alice" });
   assert.equal(events.filter((e) => e.text_delta).map((e) => e.text_delta.delta).join(""), "no writer");
   assert.ok(events.find((e) => e.done));
+});
+
+test("an unconfirmed append emits an error instead of done and discards the live session", async (t) => {
+  const { chat, sessionId, appends } = await setup(t, () => textReply("Generated"), {
+    withSessionManager: true,
+    appendStatus: grpc.status.UNAVAILABLE,
+  });
+  const request = { session_id: sessionId, content: "hi", user_id: "alice" };
+
+  const events = await chat(request);
+
+  assert.equal(appends.length, 1);
+  assert.equal(events.some((event) => event.done), false);
+  assert.match(events.at(-1)?.error?.message, /Check the chat history before retrying/);
+  await assert.rejects(chat(request), (error: grpc.ServiceError) => error.code === grpc.status.NOT_FOUND);
+  assert.equal(appends.length, 1);
 });
