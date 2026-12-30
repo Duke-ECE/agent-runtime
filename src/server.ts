@@ -351,6 +351,11 @@ export function createRuntime(
         return;
       }
       sessions.touch(session.id);
+      // A turn's user message is stamped when the request starts and its
+      // assistant message when the completed turn is written. Persisting both
+      // lets the console show the real turn duration; tool events keep their
+      // own execution-start/end timestamps.
+      const turnStartedAt = new Date();
 
       let inputTokens = 0;
       let outputTokens = 0;
@@ -426,7 +431,7 @@ export function createRuntime(
               turn.push({
                 role: "system",
                 contentJson: JSON.stringify({ content: session.agent.systemPrompt }),
-                createdAt: now,
+                createdAt: turnStartedAt,
               });
               session.agent.lastRecordedSystemPrompt = session.agent.systemPrompt;
             }
@@ -445,10 +450,10 @@ export function createRuntime(
             };
             const llmJson = JSON.stringify(llmSnapshot);
             if (llmJson !== session.agent.lastRecordedLlm) {
-              turn.push({ role: "config", contentJson: JSON.stringify({ llm: llmSnapshot }), createdAt: now });
+              turn.push({ role: "config", contentJson: JSON.stringify({ llm: llmSnapshot }), createdAt: turnStartedAt });
               session.agent.lastRecordedLlm = llmJson;
             }
-            turn.push({ role: "user", contentJson: JSON.stringify({ content: content ?? "" }), createdAt: now });
+            turn.push({ role: "user", contentJson: JSON.stringify({ content: content ?? "" }), createdAt: turnStartedAt });
             if (assistantText) {
               // Persist the turn's token usage (the same counts sent in the
               // SSE done frame) next to the assistant text so the console can

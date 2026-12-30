@@ -31,7 +31,7 @@ function loadProto(rel: string): any {
 
 // --- Fake OpenAI-compatible LLM endpoint ------------------------------------
 
-type LlmReply = { sse: string } | { status: number };
+type LlmReply = { sse: string; delayMs?: number } | { status: number; delayMs?: number };
 
 function chunk(delta: Record<string, unknown>, finishReason: string | null = null, usage?: unknown) {
   return {
@@ -86,13 +86,17 @@ async function startFakeLlm(script: (requestIndex: number) => LlmReply): Promise
     req.resume();
     req.on("end", () => {
       const reply = script(++requests);
-      if ("status" in reply) {
-        res.writeHead(reply.status, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: "llm boom" } }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(reply.sse);
+      const respond = () => {
+        if ("status" in reply) {
+          res.writeHead(reply.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "llm boom" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(reply.sse);
+      };
+      if (reply.delayMs) setTimeout(respond, reply.delayMs);
+      else respond();
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -271,6 +275,32 @@ test("tool events are recorded as tool_call/tool_result messages", async (t) => 
     output: "",
     error: SANDBOX_NOT_CONNECTED,
   });
+});
+
+test("turn writes preserve real start and completion timestamps", async (t) => {
+  const { chat, sessionId, appends } = await setup(
+    t,
+    (i) => (i === 1 ? { ...toolCallReply(), delayMs: 80 } : { ...textReply("done"), delayMs: 80 }),
+    { withSessionManager: true },
+  );
+
+  await chat({ session_id: sessionId, content: "run", user_id: "alice" });
+  await waitFor(() => appends.length === 1);
+  const messages = appends[0].messages;
+  const timestamp = (role: string) => {
+    const message = messages.find((m) => m.role === role);
+    assert.ok(message, `expected ${role} message`);
+    return Date.parse(message.created_at);
+  };
+
+  const userAt = timestamp("user");
+  const assistantAt = timestamp("assistant");
+  const callAt = timestamp("tool_call");
+  const resultAt = timestamp("tool_result");
+  assert.ok(Number.isFinite(userAt) && Number.isFinite(assistantAt) && Number.isFinite(callAt) && Number.isFinite(resultAt));
+  assert.equal(timestamp("config"), userAt);
+  assert.ok(assistantAt - userAt >= 100, `turn span ${assistantAt - userAt}ms should cover both delayed model calls`);
+  assert.ok(callAt >= userAt && resultAt >= callAt && assistantAt >= resultAt);
 });
 
 test("assistant content_json omits usage when the provider reported no token counts", async (t) => {
