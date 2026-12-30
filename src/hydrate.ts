@@ -1,3 +1,4 @@
+import { normalizeProjectAttachments, withProjectAttachments } from "./project-attachments.js";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, JsonObject, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { TranscriptTurn } from "./session-client.js";
@@ -188,7 +189,10 @@ export function transcriptToMessages(turns: TranscriptTurn[], opts: HydrateOptio
       case "user": {
         const text = textPayload(turn);
         if (text === undefined) break;
-        const message: UserMessage = { role: "user", content: [{ type: "text", text }], timestamp };
+        const attachments = normalizeProjectAttachments(parsePayload(turn)?.attachments);
+        const message: UserMessage = {
+          role: "user", content: [{ type: "text", text: withProjectAttachments(text, attachments) }], timestamp,
+        };
         messages.push(message);
         break;
       }

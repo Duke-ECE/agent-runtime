@@ -1,5 +1,6 @@
 import type { Agent } from "@earendil-works/pi-agent-core";
 import type { SessionLlmConfig } from "./llm.js";
+import type { ProjectAttachment } from "./project-attachments.js";
 import type { TurnMessageInput } from "./session-client.js";
 import { toolDefinitionsJson } from "./tool-definitions.js";
 import { INSTRUCTION_PATH, type WorkspaceInstructions } from "./workspace-instructions.js";
@@ -22,6 +23,7 @@ interface TurnState extends TurnMarkers {
 interface CompletedTurn {
   startedAt: Date;
   content: string;
+  attachments?: ProjectAttachment[];
   assistantText: string;
   inputTokens: number;
   outputTokens: number;
@@ -31,7 +33,7 @@ interface CompletedTurn {
 
 export function buildTurnTranscript(
   state: TurnState,
-  { startedAt, content, assistantText, inputTokens, outputTokens, toolMessages, supportsWorkspaceRead }: CompletedTurn,
+  { startedAt, content, attachments, assistantText, inputTokens, outputTokens, toolMessages, supportsWorkspaceRead }: CompletedTurn,
 ): { turn: TurnMessageInput[]; markers: TurnMarkers } {
   const now = new Date();
   const turn: TurnMessageInput[] = [];
@@ -93,7 +95,7 @@ export function buildTurnTranscript(
     turn.push({ role: "config", contentJson: JSON.stringify({ llm: llmSnapshot }), createdAt: startedAt });
     markers.lastRecordedLlm = llmJson;
   }
-  turn.push({ role: "user", contentJson: JSON.stringify({ content }), createdAt: startedAt });
+  turn.push({ role: "user", contentJson: JSON.stringify({ content, ...(attachments?.length ? { attachments } : {}) }), createdAt: startedAt });
   if (assistantText) {
     // Persist the turn's token usage (the same counts sent in the
     // SSE done frame) next to the assistant text so the console can

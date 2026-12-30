@@ -14,6 +14,7 @@ import { buildTools, NullExecutor, type ToolExecutor } from "./tools.js";
 import {
   parsePermissionMode, permissionPolicyText, toolsForPermission, type PermissionMode,
 } from "./permissions.js";
+import { normalizeProjectAttachments, withProjectAttachments } from "./project-attachments.js";
 import { buildTurnTranscript, type TurnMarkers } from "./turn-transcript.js";
 import {
   loadWorkspaceInstructions,
@@ -458,11 +459,18 @@ export function createRuntime(
     },
 
     chat(call: grpc.ServerWritableStream<any, any>) {
-      const { session_id, content, user_id } = call.request as {
+      const { session_id, content: incoming, user_id, attachments: rawAttachments } = call.request as {
         session_id?: string;
         content?: string;
         user_id?: string;
+        attachments?: unknown;
       };
+      const content = incoming ?? "";
+      const attachments = normalizeProjectAttachments(rawAttachments);
+      if (Array.isArray(rawAttachments) && rawAttachments.length > 0 && attachments.length !== rawAttachments.length) {
+          failStream(call, grpcError(grpc.status.INVALID_ARGUMENT, "invalid project attachments"));
+          return;
+      }
       let session;
       try {
         session = sessions.get(session_id ?? "");
@@ -567,7 +575,7 @@ export function createRuntime(
       };
       const runPrompt = async () => {
         await loadInstructions();
-        if (!call.cancelled) await agent.prompt(content ?? "");
+        if (!call.cancelled) await agent.prompt(withProjectAttachments(content, attachments));
       };
       const turn = executor instanceof CubeToolExecutor
         ? executor.runTurn(session.id, session.userId, runPrompt, () => agent.abort())
@@ -577,7 +585,7 @@ export function createRuntime(
           // Skip the write-through on error/abort turns and on client disconnect.
           if (!turnFailed && !call.cancelled) {
             const { turn, markers } = buildTurnTranscript(session.agent, {
-              startedAt: turnStartedAt, content: content ?? "", assistantText, inputTokens,
+              startedAt: turnStartedAt, content, attachments, assistantText, inputTokens,
               outputTokens, toolMessages, supportsWorkspaceRead,
             });
             if (sessionClient) {

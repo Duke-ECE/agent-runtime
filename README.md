@@ -75,6 +75,14 @@ never affect chat or its frozen configuration. The legacy
 - `TITLE_PROVIDER_SERVICE_TOKEN` — Dedicated bearer token shared with
   the gateway. Unset disables lookup and uses the chat model for titles.
 
+Project attachments: `ChatRequest.attachments` carries `{name, path, size}` for
+files the gateway imported before the turn. The runtime appends those file
+references to the model prompt and persists the same list on the user
+transcript payload; the chat text stays separate. Hydration restores saved
+attachments and legacy path lists. Paths outside `/workspace/uploads/` or with
+traversal segments are rejected before the session lookup. Requests without
+attachments behave unchanged.
+
 LLM config resolution per session: `CreateSession.llm` (api_key / base_url /
 model) wins; anything absent falls back to `LLM_API_KEY` / `LLM_BASE_URL` /
 `LLM_MODEL` env vars. Once a session has started, though, its LLM triple is

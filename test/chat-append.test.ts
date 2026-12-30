@@ -79,12 +79,16 @@ function toolCallReply(): LlmReply {
 async function startFakeLlm(script: (requestIndex: number) => LlmReply): Promise<{
   url: string;
   requests: () => number;
+  bodies: () => string[];
   close: () => Promise<void>;
 }> {
   let requests = 0;
+  const bodies: string[] = [];
   const server: HttpServer = createServer((req, res) => {
-    req.resume();
+    let raw = "";
+    req.on("data", (chunk) => { raw += String(chunk); });
     req.on("end", () => {
+      bodies.push(raw);
       const reply = script(++requests);
       const respond = () => {
         if ("status" in reply) {
@@ -104,6 +108,7 @@ async function startFakeLlm(script: (requestIndex: number) => LlmReply): Promise
   return {
     url: `http://127.0.0.1:${port}/v1`,
     requests: () => requests,
+    bodies: () => bodies,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }
@@ -158,7 +163,7 @@ async function setup(
   t: import("node:test").TestContext,
   script: (requestIndex: number) => LlmReply,
   opts: { withSessionManager: boolean; appendStatus?: grpc.status },
-): Promise<{ chat: (req: unknown) => Promise<any[]>; sessionId: string; appends: AppendCall[] }> {
+): Promise<{ chat: (req: unknown) => Promise<any[]>; sessionId: string; appends: AppendCall[]; llmBodies: string[] }> {
   const llm = await startFakeLlm(script);
   const sessionManager = opts.withSessionManager ? await startFakeSessionManager(opts.appendStatus) : undefined;
 
@@ -202,7 +207,7 @@ async function setup(
         .on("error", reject);
     });
 
-  return { chat, sessionId: session.session_id, appends: sessionManager?.appends ?? [] };
+  return { chat, sessionId: session.session_id, appends: sessionManager?.appends ?? [], llmBodies: llm.bodies() };
 }
 
 async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
@@ -351,4 +356,29 @@ test("an unconfirmed append emits an error instead of done and discards the live
   assert.match(events.at(-1)?.error?.message, /Check the chat history before retrying/);
   await assert.rejects(chat(request), (error: grpc.ServiceError) => error.code === grpc.status.NOT_FOUND);
   assert.equal(appends.length, 1);
+});
+
+test("project attachments reach the model and persist on the user transcript record", async (t) => {
+  const attachments = [
+    { name: "notes/readme.md", path: "/workspace/uploads/batch-1/notes/readme.md", size: 7 },
+  ];
+  const { chat, sessionId, appends, llmBodies } = await setup(t, () => textReply("Read it"), { withSessionManager: true });
+
+  const events = await chat({
+    session_id: sessionId,
+    content: "Read the file",
+    user_id: "alice",
+    attachments,
+  });
+  assert.ok(events.find((e) => e.done));
+  await waitFor(() => appends.length === 1);
+  const user = appends[0].messages.find((m) => m.role === "user");
+  assert.ok(user);
+  const payload = JSON.parse(user.content_json) as { content: string; attachments: unknown };
+  assert.equal(payload.content, "Read the file");
+  assert.deepEqual(payload.attachments, attachments);
+
+  await waitFor(() => llmBodies.length > 0);
+  assert.match(llmBodies[0], /Read the file/);
+  assert.match(llmBodies[0], /\/workspace\/uploads\/batch-1\/notes\/readme\.md/);
 });

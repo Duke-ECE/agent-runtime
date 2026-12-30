@@ -72,6 +72,15 @@ message ChatRequest {
   string content = 2;
   string user_id = 3;  // ownership enforced when set
   string thinking_mode = 4;  // empty = session mode; off = disable for this turn only
+  repeated ProjectAttachment attachments = 5;  // staged project files imported for this turn
+}
+
+// One project file imported from an upload batch. The name is the relative
+// path shown in the UI; the path is the resolved sandbox path the agent reads.
+message ProjectAttachment {
+  string name = 1;
+  string path = 2;
+  int64 size = 3;
 }
 
 message Session {
