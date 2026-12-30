@@ -339,6 +339,41 @@ test("default title generator uses the session LLM and its output is sanitized",
   assert.equal(titles[0].title, "How to fix flaky tests");
 });
 
+test("title_llm powers titles only and never the chat model", async (t) => {
+  const titleLlm = await startFakeLlm(() => textReply('"Platform title"'));
+  t.after(() => titleLlm.close());
+  const { createSession, chat, titles, llmRequests } = await setup(t, () => textReply("chat answer"));
+  const { session_id } = await createSession({
+    user_id: "alice",
+    title_llm: { api_key: "title-key", base_url: titleLlm.url, model: "title-model" },
+  });
+
+  const events = await chat({ session_id, content: "how do I fix flaky tests?", user_id: "alice" });
+  assert.ok(events.find((e) => e.done));
+
+  await waitFor(() => titles.length === 1);
+  assert.equal(titles[0].title, "Platform title");
+  assert.equal(llmRequests(), 1, "the chat model serves only the chat turn");
+  assert.equal(titleLlm.requests(), 1, "the title model serves only the title request");
+});
+
+test("incomplete title_llm falls back to the session model", async (t) => {
+  const { createSession, chat, titles, llmRequests } = await setup(t, (i) =>
+    i === 1 ? textReply("chat answer") : textReply("Session title"),
+  );
+  const { session_id } = await createSession({
+    user_id: "alice",
+    title_llm: { api_key: "title-key", base_url: "", model: "title-model" },
+  });
+
+  const events = await chat({ session_id, content: "a question", user_id: "alice" });
+  assert.ok(events.find((e) => e.done));
+
+  await waitFor(() => titles.length === 1);
+  assert.equal(titles[0].title, "Session title");
+  assert.equal(llmRequests(), 2);
+});
+
 test("sanitizeTitle normalizes raw LLM output", () => {
   assert.equal(sanitizeTitle("  Hello World  \n"), "Hello World");
   assert.equal(sanitizeTitle("first line\nsecond line"), "first line");

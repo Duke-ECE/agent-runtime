@@ -26,6 +26,7 @@ message CreateSessionRequest {
                               // (read, write, bash, edit); unknown names are
                               // rejected with INVALID_ARGUMENT
   string permission_mode = 6; // read-only | workspace-write; empty = workspace-write
+  LlmConfig title_llm = 7;  // optional platform title-generation model; empty = use the session llm
 }
 
 // LlmConfig points at any OpenAI-compatible endpoint.
